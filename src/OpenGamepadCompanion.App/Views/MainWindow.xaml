@@ -11,15 +11,13 @@
         AllowDrop="True"
         Drop="OnWindowDrop">
 
-    <!-- Apple macOS Sequoia Frosted Dark Window Shell -->
-    <Border CornerRadius="16"
-            Background="#161618"
-            BorderBrush="#323238"
-            BorderThickness="1"
-            Margin="14">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="28" ShadowDepth="8" Opacity="0.58" Color="Black"/>
-        </Border.Effect>
+    <!-- Apple macOS Sequoia Dark Window Shell (zero-shader soft outer elevation) -->
+    <Border CornerRadius="20" Background="#12000000" Margin="6" Padding="4">
+        <Border CornerRadius="18" Background="#24000000" Padding="4">
+            <Border CornerRadius="16"
+                    Background="#161618"
+                    BorderBrush="#323238"
+                    BorderThickness="1">
 
         <Grid>
             <Grid.ColumnDefinitions>
@@ -458,6 +456,29 @@
                                     </DockPanel>
                                 </StackPanel>
                             </Border>
+
+                            <TextBlock Text="关于与运行诊断" FontSize="12" FontWeight="SemiBold" Foreground="#8E8E93" Margin="4,0,0,6"/>
+                            <Border Background="#222227" BorderBrush="#303036" BorderThickness="1" CornerRadius="12" Margin="0,0,0,18">
+                                <StackPanel>
+                                    <DockPanel Margin="16,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Orbit 版本信息" FontSize="13.5" FontWeight="Medium" Foreground="#F5F5F7"/>
+                                            <TextBlock x:Name="AboutRuntimeDesc" Text="240Hz 高精度引擎" FontSize="11.5" Foreground="#8E8E93" Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                        <Border Background="#2E2E36" BorderBrush="#3E3E48" BorderThickness="1" CornerRadius="7" Padding="10,4" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <TextBlock x:Name="AboutVersionBadge" Text="v1.2.0" FontSize="12" FontWeight="SemiBold" Foreground="#F5F5F7"/>
+                                        </Border>
+                                    </DockPanel>
+                                    <Border Height="1" Background="#2E2E35" Margin="16,0"/>
+                                    <DockPanel Margin="16,12">
+                                        <StackPanel>
+                                            <TextBlock Text="运行日志" FontSize="13.5" FontWeight="Medium" Foreground="#F5F5F7"/>
+                                            <TextBlock x:Name="AboutLogPathText" Text="" FontSize="11.5" Foreground="#8E8E93" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" MaxWidth="480"/>
+                                        </StackPanel>
+                                        <Button x:Name="BtnOpenLogFile" Content="打开运行日志" Padding="12,5" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OnOpenLogFileClick" Style="{StaticResource IconPillButtonStyle}"/>
+                                    </DockPanel>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </ScrollViewer>
 
@@ -479,5 +500,7 @@
                 </Grid>
             </Grid>
         </Grid>
+            </Border>
+        </Border>
     </Border>
 </Window>

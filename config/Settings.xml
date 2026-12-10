@@ -8,7 +8,7 @@
   </MouseSettings>
   <NotificationSettings>
     <ShowBaloonTips>true</ShowBaloonTips>
-    <EnableSoundsOnDisable>false</EnableSoundsOnDisable>
+    <EnableSoundsOnDisable>true</EnableSoundsOnDisable>
     <AutoDisableHelpShown>true</AutoDisableHelpShown>
     <HideNotificationIcon>false</HideNotificationIcon>
   </NotificationSettings>
@@ -16,8 +16,8 @@
     <ShowInAppInSteam>true</ShowInAppInSteam>
   </SteamSettings>
   <ControllerSettings>
-    <LeftStickDeadZone>7849</LeftStickDeadZone>
-    <RightStickDeadZone>8689</RightStickDeadZone>
+    <LeftStickDeadZone>3258</LeftStickDeadZone>
+    <RightStickDeadZone>3114</RightStickDeadZone>
     <DisableWindowsControllerNavigation>true</DisableWindowsControllerNavigation>
   </ControllerSettings>
   <DisablerSettings>

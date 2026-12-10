@@ -17,7 +17,8 @@ public enum ActionKind
     CommandProcess,
     CommandTurnOffController,
     CommandToggleHelp,
-    VirtualKeyboard
+    VirtualKeyboard,
+    TabBarConditional
 }
 
 public enum MouseButtonTarget
@@ -53,6 +54,8 @@ public sealed class BindingAction
     public string ProcessTarget { get; init; } = "";
     public string ProcessArguments { get; init; } = "";
     public VirtualKeyboardCommand VkCommand { get; init; }
+    public BindingAction? TabBarAction { get; init; }
+    public BindingAction? FallbackAction { get; init; }
 
     public static BindingAction None { get; } = new() { Kind = ActionKind.None };
 }
@@ -120,7 +123,56 @@ public sealed class ProcessProfile
     public float? MouseWheelSpeed { get; set; }
     public List<BindingEntry> Bindings { get; set; } = [];
 
-    public string PrimaryProcessName => ProcessNames.FirstOrDefault() ?? Path.GetFileNameWithoutExtension(FilePath);
+    private BindingProfileMap? _cachedRuntimeMap;
+    private List<BindingEntry>? _cachedBindingsRef;
+    private int _cachedBindingsCount = -1;
+    private string? _cachedDisplayLabel;
+    private string? _cachedDisplayTitle;
+    private string? _cachedDisplayPrimary;
+
+    public string PrimaryProcessName => ProcessNames.Count > 0 ? ProcessNames[0] : Path.GetFileNameWithoutExtension(FilePath);
+
+    public string DisplayLabel
+    {
+        get
+        {
+            string primary = PrimaryProcessName;
+            if (_cachedDisplayLabel == null ||
+                !string.Equals(_cachedDisplayTitle, Title, StringComparison.Ordinal) ||
+                !string.Equals(_cachedDisplayPrimary, primary, StringComparison.Ordinal))
+            {
+                _cachedDisplayTitle = Title;
+                _cachedDisplayPrimary = primary;
+                _cachedDisplayLabel = $"{Title} ({primary})";
+            }
+            return _cachedDisplayLabel;
+        }
+    }
+
+    public void InvalidateRuntimeMap()
+    {
+        _cachedRuntimeMap = null;
+        _cachedBindingsRef = null;
+        _cachedBindingsCount = -1;
+        _cachedDisplayLabel = null;
+    }
+
+    public BindingProfileMap GetCachedRuntimeMap()
+    {
+        var bindings = Bindings;
+        if (_cachedRuntimeMap != null &&
+            ReferenceEquals(_cachedBindingsRef, bindings) &&
+            _cachedBindingsCount == bindings.Count)
+        {
+            return _cachedRuntimeMap;
+        }
+
+        var built = BuildRuntimeMap();
+        _cachedRuntimeMap = built;
+        _cachedBindingsRef = bindings;
+        _cachedBindingsCount = bindings.Count;
+        return built;
+    }
 
     public bool MatchesProcess(string processName)
     {

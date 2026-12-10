@@ -55,6 +55,8 @@ public sealed class XboxShareVoiceService : IDisposable
     private readonly ConfigManager _config;
     private readonly HardwareKeySender _keySender = new();
     private readonly Dictionary<string, IntPtr> _handles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, byte> _activeSubIdxMask = new(StringComparer.OrdinalIgnoreCase);
+    private readonly AutoResetEvent _wakeEvent = new(false);
     private readonly CancellationTokenSource _cts = new();
     private Thread? _worker;
 
@@ -86,6 +88,7 @@ public sealed class XboxShareVoiceService : IDisposable
             _keySender.SendRightAlt(false);
             StateChanged?.Invoke();
         }
+        try { _wakeEvent.Set(); } catch (ObjectDisposedException) { }
     }
 
     public void Start()
@@ -99,7 +102,11 @@ public sealed class XboxShareVoiceService : IDisposable
         _worker.Start();
     }
 
-    public void RequestRescan() => _rescanRequested = true;
+    public void RequestRescan()
+    {
+        _rescanRequested = true;
+        try { _wakeEvent.Set(); } catch (ObjectDisposedException) { }
+    }
 
     public async Task TestTriggerAsync()
     {
@@ -114,19 +121,39 @@ public sealed class XboxShareVoiceService : IDisposable
     private void RunLoop()
     {
         var token = _cts.Token;
+        var waitHandles = new WaitHandle[] { token.WaitHandle, _wakeEvent };
         var inBuf = new byte[] { 0x01, 0x01, 0x00 };
         var outBuf = new byte[64];
         long lastScanTick = 0;
+        long lastSubProbeTick = 0;
 
         try
         {
             while (!token.IsCancellationRequested)
             {
+                var sv = _config.Settings.ShareVoiceSettings;
+                if (!sv.Enabled)
+                {
+                    if (_sharePressed)
+                    {
+                        _sharePressed = false;
+                        _keySender.SendRightAlt(false);
+                    }
+                    if (_handles.Count > 0)
+                        CloseAllDevices();
+                    UpdateStatus(0, false);
+                    WaitInterval(waitHandles, 2000);
+                    continue;
+                }
+
                 long now = Environment.TickCount64;
-                if (_rescanRequested || now - lastScanTick >= 3000)
+                // Rely on WM_DEVICECHANGE (RequestRescan) for instant hotplug; use gentle fallback PnP enumeration
+                long fallbackScanInterval = _handles.Count > 0 ? 30_000 : 5_000;
+                if (_rescanRequested || now - lastScanTick >= fallbackScanInterval)
                 {
                     _rescanRequested = false;
                     lastScanTick = now;
+                    lastSubProbeTick = 0; // Probe all sub-slots after device list refresh
                     SyncXusbDevices();
                 }
 
@@ -138,9 +165,13 @@ public sealed class XboxShareVoiceService : IDisposable
                         _keySender.SendRightAlt(false);
                     }
                     UpdateStatus(0, false);
-                    WaitInterval(token, 500);
+                    WaitInterval(waitHandles, 1000);
                     continue;
                 }
+
+                bool fullSubProbe = (now - lastSubProbeTick) >= 3000;
+                if (fullSubProbe)
+                    lastSubProbeTick = now;
 
                 bool shareNow = false;
                 int aliveCount = 0;
@@ -149,8 +180,15 @@ public sealed class XboxShareVoiceService : IDisposable
                 foreach (var kv in _handles)
                 {
                     bool deviceAlive = false;
+                    byte knownMask = _activeSubIdxMask.TryGetValue(kv.Key, out byte m) ? m : (byte)0;
+                    bool scanAllSubs = fullSubProbe || knownMask == 0;
+                    byte newActiveMask = scanAllSubs ? (byte)0 : knownMask;
+
                     for (byte subIdx = 0; subIdx < 4; subIdx++)
                     {
+                        if (!scanAllSubs && (knownMask & (1 << subIdx)) == 0)
+                            continue;
+
                         inBuf[2] = subIdx;
                         if (DeviceIoControl(
                                 kv.Value,
@@ -163,27 +201,58 @@ public sealed class XboxShareVoiceService : IDisposable
                                 IntPtr.Zero) && ret >= 29)
                         {
                             deviceAlive = true;
-                            if (outBuf[2] == 1 && (outBuf[28] & 1) != 0)
+                            if (outBuf[2] == 1)
                             {
-                                shareNow = true;
+                                newActiveMask |= (byte)(1 << subIdx);
+                                if ((outBuf[28] & 1) != 0)
+                                    shareNow = true;
+                            }
+                        }
+                    }
+
+                    // If polling only cached active sub-slots found nothing, immediately fall back to scanning all 4 sub-slots
+                    if (!deviceAlive && !scanAllSubs)
+                    {
+                        newActiveMask = 0;
+                        for (byte subIdx = 0; subIdx < 4; subIdx++)
+                        {
+                            inBuf[2] = subIdx;
+                            if (DeviceIoControl(
+                                    kv.Value,
+                                    IOCTL_XUSB_GET_STATE,
+                                    inBuf,
+                                    3,
+                                    outBuf,
+                                    29,
+                                    out uint ret,
+                                    IntPtr.Zero) && ret >= 29)
+                            {
+                                deviceAlive = true;
+                                if (outBuf[2] == 1)
+                                {
+                                    newActiveMask |= (byte)(1 << subIdx);
+                                    if ((outBuf[28] & 1) != 0)
+                                        shareNow = true;
+                                }
                             }
                         }
                     }
 
                     if (deviceAlive)
+                    {
                         aliveCount++;
+                        _activeSubIdxMask[kv.Key] = newActiveMask;
+                    }
                     else
+                    {
                         (deadPaths ??= []).Add(kv.Key);
+                    }
                 }
 
                 if (deadPaths != null)
                 {
                     foreach (var p in deadPaths) CloseDevice(p);
                 }
-
-                var sv = _config.Settings.ShareVoiceSettings;
-                if (!sv.Enabled)
-                    shareNow = false;
 
                 if (shareNow != _sharePressed)
                 {
@@ -199,7 +268,7 @@ public sealed class XboxShareVoiceService : IDisposable
                                 _triggerCount++;
                                 UpdateStatus(aliveCount, true, forceNotify: true);
                                 _keySender.SendRightAlt(true);
-                                WaitInterval(token, 100);
+                                WaitInterval(waitHandles, 100);
                                 _keySender.SendRightAlt(false);
                             }
                         }
@@ -220,7 +289,10 @@ public sealed class XboxShareVoiceService : IDisposable
                     UpdateStatus(aliveCount, shareNow);
                 }
 
-                WaitInterval(token, aliveCount > 0 ? 15 : 500);
+                // 33ms (~30Hz) idle captures every human Share button tap cleanly while cutting kernel IOCTLs ~9x;
+                // 15ms while held in hold-to-talk mode for crisp release timing.
+                int nextWaitMs = aliveCount == 0 ? 1000 : (_sharePressed ? 15 : 33);
+                WaitInterval(waitHandles, nextWaitMs);
             }
         }
         finally
@@ -243,9 +315,15 @@ public sealed class XboxShareVoiceService : IDisposable
         }
     }
 
-    private static void WaitInterval(CancellationToken token, int ms)
+    private static void WaitInterval(WaitHandle[] waitHandles, int ms)
     {
-        try { token.WaitHandle.WaitOne(ms); } catch (ObjectDisposedException) { }
+        try
+        {
+            WaitHandle.WaitAny(waitHandles, ms);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void SyncXusbDevices()
@@ -311,6 +389,7 @@ public sealed class XboxShareVoiceService : IDisposable
 
     private void CloseDevice(string path)
     {
+        _activeSubIdxMask.Remove(path);
         if (_handles.Remove(path, out IntPtr h) && h != IntPtr.Zero && h != INVALID_HANDLE_VALUE)
             CloseHandle(h);
     }
@@ -322,6 +401,7 @@ public sealed class XboxShareVoiceService : IDisposable
             if (h != IntPtr.Zero && h != INVALID_HANDLE_VALUE) CloseHandle(h);
         }
         _handles.Clear();
+        _activeSubIdxMask.Clear();
     }
 
     private bool _disposed;
@@ -333,7 +413,9 @@ public sealed class XboxShareVoiceService : IDisposable
 
         _config.ConfigurationChanged -= OnConfigChanged;
         _cts.Cancel();
+        try { _wakeEvent.Set(); } catch (ObjectDisposedException) { }
         if (_worker?.IsAlive == true) _worker.Join(800);
+        _wakeEvent.Dispose();
         _cts.Dispose();
         _keySender.Dispose();
     }

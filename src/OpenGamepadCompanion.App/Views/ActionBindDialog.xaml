@@ -9,14 +9,12 @@
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         PreviewKeyDown="OnWindowPreviewKeyDown">
-    <Border CornerRadius="16"
-            Background="#1C1C20"
-            BorderBrush="#363640"
-            BorderThickness="1"
-            Margin="10">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.6" Color="Black"/>
-        </Border.Effect>
+    <Border CornerRadius="20" Background="#14000000" Margin="4" Padding="3">
+        <Border CornerRadius="18" Background="#28000000" Padding="3">
+            <Border CornerRadius="16"
+                    Background="#1C1C20"
+                    BorderBrush="#363640"
+                    BorderThickness="1">
 
         <Grid Margin="20">
             <Grid.RowDefinitions>
@@ -108,5 +106,7 @@
                 <TextBlock Text="点击任意动作磁贴即刻生效并自动保存" Foreground="#475569" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"/>
             </DockPanel>
         </Grid>
+            </Border>
+        </Border>
     </Border>
 </Window>

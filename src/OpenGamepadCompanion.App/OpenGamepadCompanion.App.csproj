@@ -11,10 +11,13 @@
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <AssemblyName>Orbit</AssemblyName>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <Product>Orbit</Product>
     <AssemblyTitle>Orbit</AssemblyTitle>
   </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildTimestamp" Value="$([System.DateTime]::Now.ToString('yyyy-MM-dd HH:mm'))" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\OpenGamepadCompanion.Core\OpenGamepadCompanion.Core.csproj" />
     <None Include="..\..\config\**" Link="config\%(RecursiveDir)%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />

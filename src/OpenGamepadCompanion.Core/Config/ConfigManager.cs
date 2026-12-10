@@ -4,7 +4,10 @@ namespace OpenGamepadCompanion.Core.Config;
 
 public sealed class ConfigManager
 {
+    private int _version;
+
     public string ConfigDirectory { get; }
+    public int Version => Volatile.Read(ref _version);
 
     public AppSettings Settings { get; private set; } = new();
     public BindingProfileMap DesktopBindings { get; private set; } = DefaultBindings.CreateDefaultMouseModeMap();
@@ -116,12 +119,14 @@ public sealed class ConfigManager
         }
 
         Profiles = loadedProfiles;
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
     public void SaveSettings()
     {
         Settings.SaveXml(SettingsPath);
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
@@ -129,6 +134,7 @@ public sealed class ConfigManager
     {
         DesktopBindings = updatedMap.Clone();
         SaveDiffAgainstDefaults(DesktopBindings, DefaultBindings.CreateDefaultMouseModeMap(), MouseBindingsPath);
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
@@ -136,6 +142,7 @@ public sealed class ConfigManager
     {
         KeyboardBindings = updatedMap.Clone();
         SaveDiffAgainstDefaults(KeyboardBindings, DefaultBindings.CreateDefaultKeyboardModeMap(), KeyboardBindingsPath);
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
@@ -151,10 +158,12 @@ public sealed class ConfigManager
 
         Directory.CreateDirectory(Path.GetDirectoryName(profile.FilePath)!);
         File.WriteAllText(profile.FilePath, DirectiveParser.SerializeCcp(profile));
+        profile.InvalidateRuntimeMap();
 
         if (!Profiles.Contains(profile))
             Profiles.Add(profile);
 
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
@@ -163,18 +172,21 @@ public sealed class ConfigManager
         if (!string.IsNullOrWhiteSpace(profile.FilePath) && File.Exists(profile.FilePath))
             File.Delete(profile.FilePath);
         Profiles.Remove(profile);
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
     public void SaveDisabledProcesses()
     {
         File.WriteAllLines(DisabledProcessesPath, DisabledProcesses.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
     public void SaveIgnoredFullscreenProcesses()
     {
         File.WriteAllLines(IgnoredFullscreenProcessesPath, IgnoredFullscreenProcesses.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        Interlocked.Increment(ref _version);
         ConfigurationChanged?.Invoke();
     }
 
@@ -183,9 +195,21 @@ public sealed class ConfigManager
         if (string.IsNullOrWhiteSpace(processName))
             return null;
 
-        // Non-workshop profiles first, then workshop profiles
-        return Profiles.FirstOrDefault(p => !p.IsWorkshop && p.MatchesProcess(processName))
-            ?? Profiles.FirstOrDefault(p => p.IsWorkshop && p.MatchesProcess(processName));
+        // Zero-allocation scan: non-workshop profiles first, then workshop profiles
+        var profiles = Profiles;
+        ProcessProfile? workshopMatch = null;
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            var p = profiles[i];
+            if (!p.MatchesProcess(processName))
+                continue;
+
+            if (!p.IsWorkshop)
+                return p;
+
+            workshopMatch ??= p;
+        }
+        return workshopMatch;
     }
 
     private static void SaveDiffAgainstDefaults(BindingProfileMap current, BindingProfileMap defaults, string targetCfgPath)

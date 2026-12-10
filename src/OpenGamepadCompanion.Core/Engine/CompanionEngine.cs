@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Media;
 using System.Windows.Forms;
 using OpenGamepadCompanion.Core.Config;
+using OpenGamepadCompanion.Core.Diagnostics;
 using OpenGamepadCompanion.Core.Input;
 using OpenGamepadCompanion.Core.Models;
 
@@ -53,12 +54,20 @@ public sealed class CompanionEngine : IDisposable
     private readonly HashSet<Keys> _heldPhysicalKeys = new();
     private readonly HashSet<MouseButtonTarget> _heldMouseButtons = new();
     private readonly Dictionary<PadSlot, double> _nextRepeatAt = new();
-    private readonly HashSet<PadControl> _prevDownControls = new();
-    private readonly Dictionary<PadControl, PadSlot> _activeBoundSlotByControl = new();
+    private uint _prevDownMask;
+    private readonly Dictionary<PadControl, BindingEntry> _activeBoundEntryByControl = new();
+
+    private string? _cachedProfileProcName;
+    private int _cachedConfigVersion = -1;
+    private int _cachedProfilesCount = -1;
+    private ProcessProfile? _cachedProfile;
 
     private Thread? _loopThread;
     private volatile bool _running;
     private double _totalSeconds;
+    private double _lastActiveInputSeconds = -10.0;
+    private bool _mouseMovementNeedsReset;
+    private bool _vkStickWasActive;
 
     private bool _manualDisabledSystemWide;
     private IntPtr _fullscreenOverriddenWindow;
@@ -123,11 +132,13 @@ public sealed class CompanionEngine : IDisposable
                 else
                     _config.DisabledProcesses.Add(fg.ProcessName);
                 _config.SaveDisabledProcesses();
+                OrbitLogger.Info("Toggle", $"SetManualEnabled({enabled}) per-process='{fg.ProcessName}'");
             }
         }
         else
         {
             _manualDisabledSystemWide = !enabled;
+            OrbitLogger.Info("Toggle", $"SetManualEnabled({enabled}) system-wide disabled={_manualDisabledSystemWide}");
         }
 
         if (!enabled)
@@ -136,27 +147,108 @@ public sealed class CompanionEngine : IDisposable
 
     private void LoopMain()
     {
-        var sw = Stopwatch.StartNew();
-        double prevSec = sw.Elapsed.TotalSeconds;
+        using var pacer = new HighResFramePacer();
+        OrbitLogger.Info("Engine", $"EngineLoop started: adaptive 240Hz active / 60Hz idle / 20Hz paused / 8Hz disconnected, pacer={pacer.ModeDescription}");
+
+        long activePeriodTicks = (long)Math.Round(Stopwatch.Frequency / 240.0);
+        long connectedIdlePeriodTicks = (long)Math.Round(Stopwatch.Frequency / 60.0);
+        long pausedPeriodTicks = (long)Math.Round(Stopwatch.Frequency / 20.0);
+        long disconnectedPeriodTicks = (long)Math.Round(Stopwatch.Frequency / 8.0);
+
+        long prevStepTicks = Stopwatch.GetTimestamp();
+        long nextDeadlineTicks = prevStepTicks + disconnectedPeriodTicks;
+        long lastPeriodTicks = disconnectedPeriodTicks;
+        long lastStallLogMs = -10_000;
+        long lastErrorLogMs = -10_000;
 
         while (_running)
         {
-            double nowSec = sw.Elapsed.TotalSeconds;
-            double dt = Math.Clamp(nowSec - prevSec, 0.001, 0.1);
-            prevSec = nowSec;
+            long stepStartTicks = Stopwatch.GetTimestamp();
+            double dt = Math.Clamp((stepStartTicks - prevStepTicks) / (double)Stopwatch.Frequency, 0.0005, 0.05);
+            prevStepTicks = stepStartTicks;
 
             try
             {
                 Step(dt);
             }
-            catch
+            catch (Exception ex)
             {
-                // Never crash the input loop thread
+                long errNowMs = Environment.TickCount64;
+                if (errNowMs - lastErrorLogMs >= 2000)
+                {
+                    lastErrorLogMs = errNowMs;
+                    OrbitLogger.Error("Engine", "Unhandled exception in EngineLoop.Step", ex);
+                }
             }
 
-            Thread.Sleep(8); // ~125Hz responsive polling
+            long afterStepTicks = Stopwatch.GetTimestamp();
+            double stepMs = (afterStepTicks - stepStartTicks) * 1000.0 / Stopwatch.Frequency;
+            if (stepMs > 25.0)
+            {
+                long stallNowMs = Environment.TickCount64;
+                if (stallNowMs - lastStallLogMs >= 2000)
+                {
+                    lastStallLogMs = stallNowMs;
+                    OrbitLogger.Warn("Engine", $"Frame stall: step={stepMs:F1}ms, dt={dt * 1000.0:F1}ms, status={_lastStatus}, fg={LastForeground.ProcessName}");
+                }
+            }
+
+            long period;
+            if (!LastPadState.IsConnected)
+            {
+                period = disconnectedPeriodTicks;
+            }
+            else if (_lastStatus != CompanionStatus.Enabled)
+            {
+                period = pausedPeriodTicks;
+            }
+            else
+            {
+                bool isRecentlyActive = (_totalSeconds - _lastActiveInputSeconds) <= 0.40 ||
+                                        _heldMouseButtons.Count > 0 ||
+                                        _heldPhysicalKeys.Count > 0;
+                period = isRecentlyActive ? activePeriodTicks : connectedIdlePeriodTicks;
+            }
+
+            if (period != lastPeriodTicks)
+            {
+                lastPeriodTicks = period;
+                nextDeadlineTicks = afterStepTicks + period;
+            }
+            else
+            {
+                nextDeadlineTicks += period;
+                if (nextDeadlineTicks < afterStepTicks - period * 2)
+                    nextDeadlineTicks = afterStepTicks + period;
+            }
+
+            pacer.WaitUntil(nextDeadlineTicks, allowMicroSpin: false);
         }
+
+        OrbitLogger.Info("Engine", "EngineLoop stopped");
     }
+
+    private ProcessProfile? ResolveCachedProfile(string? processName)
+    {
+        int ver = _config.Version;
+        int count = _config.Profiles.Count;
+        if (ver == _cachedConfigVersion &&
+            count == _cachedProfilesCount &&
+            string.Equals(_cachedProfileProcName, processName, StringComparison.OrdinalIgnoreCase))
+        {
+            return _cachedProfile;
+        }
+
+        _cachedConfigVersion = ver;
+        _cachedProfilesCount = count;
+        _cachedProfileProcName = processName;
+        _cachedProfile = _config.FindProfileForProcess(processName);
+        return _cachedProfile;
+    }
+
+    private static uint ControlBit(PadControl ctrl) => 1u << (int)ctrl;
+
+    private bool WasControlDown(PadControl ctrl) => (_prevDownMask & ControlBit(ctrl)) != 0;
 
     /// <summary>
     /// Executes a single deterministic engine frame (exposed publicly for automated tests).
@@ -181,8 +273,9 @@ public sealed class CompanionEngine : IDisposable
 
         if (!pad.IsConnected)
         {
-            ReleaseAllHeldOutputs();
-            _prevDownControls.Clear();
+            if (_prevDownMask != 0 || _heldMouseButtons.Count > 0 || _heldPhysicalKeys.Count > 0 || _mouseMovementNeedsReset)
+                ReleaseAllHeldOutputs();
+            _prevDownMask = 0;
             _toggleComboLatched = false;
             UpdateStatus(CompanionStatus.Disconnected, "已断开连接");
             return;
@@ -193,6 +286,7 @@ public sealed class CompanionEngine : IDisposable
         bool startDown = pad.IsControlDown(PadControl.Start);
         if (backDown && startDown)
         {
+            _lastActiveInputSeconds = _totalSeconds;
             if (!_toggleComboLatched)
             {
                 _toggleComboLatched = true;
@@ -208,24 +302,56 @@ public sealed class CompanionEngine : IDisposable
             _toggleComboLatched = false;
         }
 
-        // Resolve matching process profile
-        var procProfile = _config.FindProfileForProcess(fg.ProcessName);
+        // Resolve matching process profile (cached -> zero alloc on steady foreground)
+        var procProfile = ResolveCachedProfile(fg.ProcessName);
 
         // Check Disablers (exact Controller Companion MasterManualDisablingLooper + FullScreenLoopDisabler order)
         var status = EvaluateEnabledStatus(fg, procProfile);
-        string profileLabel = procProfile != null ? $"{procProfile.Title} ({procProfile.PrimaryProcessName})" : "桌面";
+        string profileLabel = procProfile != null ? procProfile.DisplayLabel : "桌面";
         UpdateStatus(status, profileLabel);
 
         if (status != CompanionStatus.Enabled)
         {
             // When auto-paused by a fullscreen game or disabled, force-hide virtual keyboard & block all simulated inputs!
-            ReleaseAllHeldOutputs(hideVirtualKeyboard: true);
+            if (_prevDownMask != 0 || _heldMouseButtons.Count > 0 || _heldPhysicalKeys.Count > 0 || _mouseMovementNeedsReset || VirtualKeyboard?.IsVisible == true)
+                ReleaseAllHeldOutputs(hideVirtualKeyboard: true);
             SyncPrevControls(pad);
             return;
         }
 
-        // Choose active BindingProfileMap (VirtualKeyboard mode vs Process profile vs Desktop MouseMode)
         bool vkVisible = VirtualKeyboard?.IsVisible == true;
+        bool hasAnyRawInput = pad.RawButtons != 0 ||
+                              pad.LeftTriggerDigital ||
+                              pad.RightTriggerDigital ||
+                              pad.LeftStick.X != 0f || pad.LeftStick.Y != 0f ||
+                              pad.RightStick.X != 0f || pad.RightStick.Y != 0f;
+
+        if (hasAnyRawInput)
+        {
+            _lastActiveInputSeconds = _totalSeconds;
+        }
+        else if (_prevDownMask == 0 &&
+                 _heldMouseButtons.Count == 0 &&
+                 _heldPhysicalKeys.Count == 0 &&
+                 _activeDirectionalStickKeys.Count == 0 &&
+                 _activeBoundEntryByControl.Count == 0 &&
+                 _nextVkDpadRepeatAt == 0)
+        {
+            // Pure idle fast path (works even while Virtual Keyboard is open with sticks/buttons centered)
+            if (_vkStickWasActive)
+            {
+                VirtualKeyboard?.UpdateStick(StickVector.Zero, dtSeconds);
+                _vkStickWasActive = false;
+            }
+            if (_mouseMovementNeedsReset)
+            {
+                _mousePhysics.ResetMovement();
+                _mouseMovementNeedsReset = false;
+            }
+            return;
+        }
+
+        // Choose active BindingProfileMap (VirtualKeyboard mode vs Process profile vs Desktop MouseMode)
         BindingProfileMap activeMap;
         if (vkVisible)
         {
@@ -233,7 +359,7 @@ public sealed class CompanionEngine : IDisposable
         }
         else if (procProfile != null)
         {
-            activeMap = procProfile.BuildRuntimeMap();
+            activeMap = procProfile.GetCachedRuntimeMap();
         }
         else
         {
@@ -247,17 +373,24 @@ public sealed class CompanionEngine : IDisposable
         _mousePhysics.WheelSpeed = procProfile?.MouseWheelSpeed ?? settings.MouseSettings.WheelSpeed;
 
         // Determine active modifier layer (Primary, Back, Alt1, Alt2)
-        ModifierLayer activeLayer = ResolveActiveModifierLayer(pad, activeMap);
+        ModifierLayer activeLayer = (pad.RawButtons != 0 || pad.LeftTriggerDigital || pad.RightTriggerDigital)
+            ? ResolveActiveModifierLayer(pad, activeMap)
+            : ModifierLayer.Primary;
 
         // Compute mouse speed scaler if any held button binds MouseSpeedScale
         float speedScale = 1.0f;
-        foreach (var ctrl in PadSlot.AllControls)
+        if (pad.RawButtons != 0 || pad.LeftTriggerDigital || pad.RightTriggerDigital)
         {
-            if (!ctrl.IsStickControl() && pad.IsControlDown(ctrl))
+            var allCtrls = PadSlot.AllControls;
+            for (int i = 0; i < allCtrls.Count; i++)
             {
-                var entry = ResolveSlotEntry(activeMap, activeLayer, ctrl);
-                if (entry?.Action.Kind == ActionKind.MouseSpeedScale)
-                    speedScale *= entry.Action.SpeedScale;
+                var ctrl = allCtrls[i];
+                if (!ctrl.IsStickControl() && pad.IsControlDown(ctrl))
+                {
+                    var entry = ResolveSlotEntry(activeMap, activeLayer, ctrl);
+                    if (entry?.Action.Kind == ActionKind.MouseSpeedScale)
+                        speedScale *= entry.Action.SpeedScale;
+                }
             }
         }
         _mousePhysics.SpeedScale = speedScale;
@@ -283,10 +416,10 @@ public sealed class CompanionEngine : IDisposable
         int dx = (pad.IsControlDown(PadControl.DPadRight) ? 1 : 0) - (pad.IsControlDown(PadControl.DPadLeft) ? 1 : 0);
         int dy = (pad.IsControlDown(PadControl.DPadDown) ? 1 : 0) - (pad.IsControlDown(PadControl.DPadUp) ? 1 : 0);
 
-        bool wasAnyDpad = _prevDownControls.Contains(PadControl.DPadUp) ||
-                          _prevDownControls.Contains(PadControl.DPadDown) ||
-                          _prevDownControls.Contains(PadControl.DPadLeft) ||
-                          _prevDownControls.Contains(PadControl.DPadRight);
+        bool wasAnyDpad = WasControlDown(PadControl.DPadUp) ||
+                          WasControlDown(PadControl.DPadDown) ||
+                          WasControlDown(PadControl.DPadLeft) ||
+                          WasControlDown(PadControl.DPadRight);
 
         if (dx == 0 && dy == 0)
         {
@@ -341,6 +474,7 @@ public sealed class CompanionEngine : IDisposable
         {
             // Override fullscreen auto-disable for this fullscreen window!
             _fullscreenOverriddenWindow = fg.WindowHandle;
+            OrbitLogger.Info("Toggle", $"Back+Start overrode fullscreen pause for proc='{fg.ProcessName}' hwnd=0x{fg.WindowHandle.ToInt64():X}");
             RaiseToggleFeedback(nowEnabled: true, "手柄控制已启用（已覆写全屏自动禁用）");
             return;
         }
@@ -354,12 +488,14 @@ public sealed class CompanionEngine : IDisposable
                 {
                     _config.DisabledProcesses.Remove(fg.ProcessName);
                     _config.SaveDisabledProcesses();
+                    OrbitLogger.Info("Toggle", $"Back+Start enabled per-process='{fg.ProcessName}'");
                     RaiseToggleFeedback(nowEnabled: true, $"已为进程 {fg.ProcessName} 启用手柄控制");
                 }
                 else
                 {
                     _config.DisabledProcesses.Add(fg.ProcessName);
                     _config.SaveDisabledProcesses();
+                    OrbitLogger.Info("Toggle", $"Back+Start disabled per-process='{fg.ProcessName}'");
                     RaiseToggleFeedback(nowEnabled: false, $"已为进程 {fg.ProcessName} 禁用手柄控制");
                 }
             }
@@ -367,6 +503,7 @@ public sealed class CompanionEngine : IDisposable
         else
         {
             _manualDisabledSystemWide = !_manualDisabledSystemWide;
+            OrbitLogger.Info("Toggle", $"Back+Start system-wide disabled={_manualDisabledSystemWide} proc='{fg.ProcessName}'");
             RaiseToggleFeedback(
                 nowEnabled: !_manualDisabledSystemWide,
                 _manualDisabledSystemWide ? "控制已禁用（Back + Start）" : "控制已启用（Back + Start）");
@@ -413,6 +550,25 @@ public sealed class CompanionEngine : IDisposable
         return null;
     }
 
+    private BindingEntry? ResolveRuntimeEntry(BindingEntry entry)
+    {
+        if (entry.Action.Kind != ActionKind.TabBarConditional)
+            return entry;
+
+        bool onTabBar = _windowTracker.IsCursorOnBrowserTabBar(LastForeground);
+        var chosen = onTabBar ? entry.Action.TabBarAction : entry.Action.FallbackAction;
+        if (chosen == null || chosen.Kind == ActionKind.None)
+            return null;
+
+        return new BindingEntry
+        {
+            Slot = entry.Slot,
+            Title = entry.Title,
+            RawCommand = entry.RawCommand,
+            Action = chosen
+        };
+    }
+
     private void ProcessButtons(
         NormalizedPadState pad,
         BindingProfileMap map,
@@ -433,7 +589,7 @@ public sealed class CompanionEngine : IDisposable
             }
 
             bool isDown = pad.IsControlDown(ctrl);
-            bool wasDown = _prevDownControls.Contains(ctrl);
+            bool wasDown = WasControlDown(ctrl);
 
             if (isDown && !wasDown)
             {
@@ -441,32 +597,28 @@ public sealed class CompanionEngine : IDisposable
                 var entry = ResolveSlotEntry(map, activeLayer, ctrl);
                 if (entry != null && entry.Action.Kind != ActionKind.None && entry.Action.Kind != ActionKind.ModifierHold)
                 {
-                    _activeBoundSlotByControl[ctrl] = entry.Slot;
-                    OnButtonPressed(entry, canLaunchPrograms);
+                    var effectiveEntry = ResolveRuntimeEntry(entry);
+                    if (effectiveEntry != null)
+                    {
+                        _activeBoundEntryByControl[ctrl] = effectiveEntry;
+                        OnButtonPressed(effectiveEntry, canLaunchPrograms);
+                    }
                 }
             }
             else if (isDown && wasDown)
             {
                 // Held down: check if the bound layer is still valid or handle auto-repeat
-                if (_activeBoundSlotByControl.TryGetValue(ctrl, out var boundSlot))
+                if (_activeBoundEntryByControl.TryGetValue(ctrl, out var activeEntry))
                 {
-                    var entry = map.TryGet(boundSlot);
-                    if (entry != null)
-                    {
-                        OnButtonHeld(entry);
-                    }
+                    OnButtonHeld(activeEntry);
                 }
             }
             else if (!isDown && wasDown)
             {
                 // Released: release whatever action was started when this button went down!
-                if (_activeBoundSlotByControl.Remove(ctrl, out var boundSlot))
+                if (_activeBoundEntryByControl.Remove(ctrl, out var activeEntry))
                 {
-                    var entry = map.TryGet(boundSlot);
-                    if (entry != null)
-                    {
-                        OnButtonReleased(entry);
-                    }
+                    OnButtonReleased(activeEntry);
                 }
             }
         }
@@ -633,6 +785,7 @@ public sealed class CompanionEngine : IDisposable
                 }
 
                 var (dx, dy) = _mousePhysics.StepMovement(vec, dtSeconds, entry.Action.Inverted);
+                _mouseMovementNeedsReset = vec.X != 0f || vec.Y != 0f;
                 if (dx != 0 || dy != 0)
                     _input.MouseMoveRelative(dx, dy);
                 break;
@@ -664,6 +817,7 @@ public sealed class CompanionEngine : IDisposable
 
             case ActionKind.VirtualKeyboard when entry.Action.VkCommand == VirtualKeyboardCommand.Move:
             {
+                _vkStickWasActive = vec.Magnitude >= 0.22f;
                 VirtualKeyboard?.UpdateStick(vec, dtSeconds);
                 break;
             }
@@ -766,21 +920,33 @@ public sealed class CompanionEngine : IDisposable
             _input.KeyUp(k);
         _heldPhysicalKeys.Clear();
         _activeDirectionalStickKeys.Clear();
-        _activeBoundSlotByControl.Clear();
+        _activeBoundEntryByControl.Clear();
         _nextRepeatAt.Clear();
         _doubleClickStabilizeUntil = -10.0;
         _leftDragIntentStarted = false;
         _mousePhysics.ResetMovement();
+        _mouseMovementNeedsReset = false;
+        _vkStickWasActive = false;
+        _nextVkDpadRepeatAt = 0;
     }
 
     private void SyncPrevControls(NormalizedPadState pad)
     {
-        _prevDownControls.Clear();
-        foreach (var ctrl in PadSlot.AllControls)
+        if (pad.RawButtons == 0 && !pad.LeftTriggerDigital && !pad.RightTriggerDigital)
         {
-            if (!ctrl.IsStickControl() && pad.IsControlDown(ctrl))
-                _prevDownControls.Add(ctrl);
+            _prevDownMask = 0;
+            return;
         }
+
+        uint mask = 0;
+        var allCtrls = PadSlot.AllControls;
+        for (int i = 0; i < allCtrls.Count; i++)
+        {
+            var ctrl = allCtrls[i];
+            if (!ctrl.IsStickControl() && pad.IsControlDown(ctrl))
+                mask |= ControlBit(ctrl);
+        }
+        _prevDownMask = mask;
     }
 
     private void UpdateStatus(CompanionStatus newStatus, string profileLabel)
@@ -792,6 +958,11 @@ public sealed class CompanionEngine : IDisposable
 
         if (changed)
         {
+            string titleSnippet = Truncate(LastForeground.WindowTitle, 60);
+            OrbitLogger.Info(
+                "Status",
+                $"{prev} -> {newStatus} | profile='{profileLabel}' | proc='{LastForeground.ProcessName}' | hwnd=0x{LastForeground.WindowHandle.ToInt64():X} | fullscreen={LastForeground.IsFullscreen}({LastForeground.FullscreenReason}) | title='{titleSnippet}'");
+
             StatusChanged?.Invoke(newStatus, profileLabel);
 
             if (prev == CompanionStatus.DisabledFullscreen && newStatus == CompanionStatus.Enabled &&
@@ -802,6 +973,14 @@ public sealed class CompanionEngine : IDisposable
                     "全屏结束后已自动恢复控制（全屏中可按 Back+Start 强制启用）");
             }
         }
+    }
+
+    private static string Truncate(string? value, int maxLen)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "";
+        string singleLine = value.Replace('\r', ' ').Replace('\n', ' ');
+        return singleLine.Length <= maxLen ? singleLine : singleLine[..maxLen] + "...";
     }
 
     private static void LaunchProcessSafe(string target, string args)

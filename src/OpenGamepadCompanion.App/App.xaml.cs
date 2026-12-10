@@ -1,14 +1,17 @@
 using System.IO;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
 using System.Windows;
 using System.Windows.Forms;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using OpenGamepadCompanion.App.Assets;
 using OpenGamepadCompanion.App.Views;
 using OpenGamepadCompanion.Core.Config;
+using OpenGamepadCompanion.Core.Diagnostics;
 using OpenGamepadCompanion.Core.Engine;
 using OpenGamepadCompanion.Core.Input;
 using OpenGamepadCompanion.Core.Models;
@@ -25,6 +28,7 @@ public partial class App : Application
     private ToolStripMenuItem? _statusMenuItem;
     private ToolStripMenuItem? _shareVoiceMenuItem;
     private DeviceHotplugSink? _deviceHotplugSink;
+    private XInputGamepadPoller? _poller;
 
     public ConfigManager Config { get; private set; } = null!;
     public CompanionEngine Engine { get; private set; } = null!;
@@ -32,12 +36,39 @@ public partial class App : Application
     public ActiveWindowTracker WindowTracker { get; private set; } = null!;
     public SendInputSimulator InputSimulator { get; private set; } = null!;
 
+    public static string AppVersionShort { get; } = ResolveVersionShort();
+    public static string BuildTimestamp { get; } = ResolveBuildTimestamp();
+    public static string AppVersionFull => string.IsNullOrEmpty(BuildTimestamp)
+        ? AppVersionShort
+        : $"{AppVersionShort} ({BuildTimestamp})";
+
+    private static string ResolveVersionShort()
+    {
+        var ver = typeof(App).Assembly.GetName().Version;
+        return ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v1.2.0";
+    }
+
+    private static string ResolveBuildTimestamp()
+    {
+        return typeof(App).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => string.Equals(a.Key, "BuildTimestamp", StringComparison.Ordinal))
+            ?.Value ?? "";
+    }
+
     private MainWindow? _settingsWindow;
     private SpiralKeyboardWindow? _keyboardWindow;
     private HelpOverlayWindow? _helpWindow;
+    private IVirtualKeyboardController _lazyKeyboard = null!;
+    private CompanionStatus? _lastTrayIconStatus;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // Orbit is a lightweight 2D tray utility using layered windows (AllowsTransparency=True).
+        // Rendering in SoftwareOnly mode avoids creating a persistent Direct3D9 device / ~67MB VRAM allocation
+        // and eliminates GPU 3D engine contention with games and AI workloads.
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
         base.OnStartup(e);
 
         bool isSelfTest = e.Args.Any(a => a.Equals("--self-test-ui", StringComparison.OrdinalIgnoreCase)
@@ -45,6 +76,7 @@ public partial class App : Application
 
         DispatcherUnhandledException += (_, exArgs) =>
         {
+            OrbitLogger.Error("App", "DispatcherUnhandledException", exArgs.Exception);
             string logPath = Path.Combine(AppContext.BaseDirectory, "ui_error.log");
             try { File.WriteAllText(logPath, exArgs.Exception.ToString()); } catch { }
             if (isSelfTest)
@@ -52,6 +84,13 @@ public partial class App : Application
                 Console.Error.WriteLine(exArgs.Exception);
                 Environment.Exit(2);
             }
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, exArgs) =>
+        {
+            if (exArgs.ExceptionObject is Exception ex)
+                OrbitLogger.Error("App", $"UnhandledException (terminating={exArgs.IsTerminating})", ex);
+            OrbitLogger.Shutdown();
         };
 
         if (!isSelfTest)
@@ -92,7 +131,17 @@ public partial class App : Application
                 executeOnlyOnce: false);
         }
 
+        string prioritySummary = StartupManager.EnsureInteractiveProcessPriority();
         string configDir = ResolveConfigDirectory();
+        if (!isSelfTest)
+        {
+            string logDir = ResolveLogDirectory(configDir);
+            OrbitLogger.Initialize(logDir);
+            OrbitLogger.Info(
+                "App",
+                $"Orbit starting | version={AppVersionFull} | pid={Environment.ProcessId} | admin={StartupManager.IsRunningAsAdministrator()} | prio=({prioritySummary}) | exe='{Environment.ProcessPath}' | args='{string.Join(' ', e.Args)}' | config='{configDir}' | logs='{logDir}'");
+        }
+
         Config = new ConfigManager(configDir);
 
         if (!File.Exists(Config.SettingsPath))
@@ -150,31 +199,37 @@ public partial class App : Application
             StartupManager.RetireLegacyXboxDoubaoVoice();
         }
 
-        // Once running as Administrator with RunOnAdminAndLockScreen enabled, ensure the Logon HIGHEST task is registered
+        // Once running as Administrator with RunOnAdminAndLockScreen enabled, ensure the Logon HIGHEST task is registered & up-to-date (Priority <= 4, PT0S)
         if (!isSelfTest &&
             Config.Settings.StartupSettings.RunOnAdminAndLockScreen &&
-            StartupManager.IsRunningAsAdministrator() &&
-            !StartupManager.IsElevatedTaskInstalled())
+            StartupManager.IsRunningAsAdministrator())
         {
             string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "Orbit.exe");
-            StartupManager.ApplySystemStartup(exePath, true, true);
+            if (!StartupManager.IsElevatedTaskUpToDate(exePath))
+            {
+                var (ok, msg) = StartupManager.ApplySystemStartup(exePath, true, true);
+                OrbitLogger.Info("Startup", $"Upgraded elevated scheduled task: ok={ok}, msg='{msg}'");
+            }
         }
 
         WindowTracker = new ActiveWindowTracker();
         InputSimulator = new SendInputSimulator();
-        var poller = new XInputGamepadPoller();
+        _poller = new XInputGamepadPoller();
 
-        Engine = new CompanionEngine(Config, poller, InputSimulator, WindowTracker);
+        Engine = new CompanionEngine(Config, _poller, InputSimulator, WindowTracker);
         ShareVoice = new XboxShareVoiceService(Config);
-        _deviceHotplugSink = new DeviceHotplugSink(() => ShareVoice.RequestRescan());
+        _deviceHotplugSink = new DeviceHotplugSink(() =>
+        {
+            ShareVoice.RequestRescan();
+            _poller.RequestRescan();
+        });
 
-        _keyboardWindow = new SpiralKeyboardWindow(Config, InputSimulator);
-        _helpWindow = new HelpOverlayWindow(Config, Engine);
-        Engine.VirtualKeyboard = _keyboardWindow;
+        _lazyKeyboard = new LazyVirtualKeyboardController(this);
+        Engine.VirtualKeyboard = _lazyKeyboard;
 
         Engine.StatusChanged += OnEngineStatusChanged;
         Engine.BalloonNotificationRequested += OnBalloonRequested;
-        Engine.ToggleHelpRequested += () => Dispatcher.BeginInvoke(() => _helpWindow?.ToggleOverlay());
+        Engine.ToggleHelpRequested += () => Dispatcher.BeginInvoke(() => EnsureHelpWindow().ToggleOverlay());
         Config.ConfigurationChanged += () => Dispatcher.BeginInvoke(() =>
         {
             if (_shareVoiceMenuItem != null)
@@ -250,9 +305,10 @@ public partial class App : Application
             bindDlg.Close();
 
             // 7. Spiral Radial Keyboard
-            _keyboardWindow!.Show();
-            _keyboardWindow.RenderRing();
-            CaptureWindowPng(_keyboardWindow, Path.Combine(outDir, "07_spiral_keyboard.png"));
+            var kbWin = EnsureKeyboardWindow();
+            kbWin.Show();
+            kbWin.RenderRing();
+            CaptureWindowPng(kbWin, Path.Combine(outDir, "07_spiral_keyboard.png"));
 
             ExitApplication();
         });
@@ -306,11 +362,35 @@ public partial class App : Application
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OrbitGamepad");
     }
 
+    private static string ResolveLogDirectory(string configDir)
+    {
+        try
+        {
+            string trimmed = configDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(Path.GetFileName(trimmed), "config", StringComparison.OrdinalIgnoreCase))
+            {
+                var parent = Directory.GetParent(trimmed);
+                if (parent != null)
+                {
+                    string candidate = Path.Combine(parent.FullName, "logs");
+                    Directory.CreateDirectory(candidate);
+                    return candidate;
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to configDir/logs
+        }
+
+        return Path.Combine(configDir, "logs");
+    }
+
     private void InitializeTrayIcon()
     {
         var menu = new ContextMenuStrip();
 
-        _statusMenuItem = new ToolStripMenuItem("Orbit · 就绪") { Enabled = false };
+        _statusMenuItem = new ToolStripMenuItem($"Orbit {AppVersionShort} · 就绪") { Enabled = false };
         var toggleItem = new ToolStripMenuItem("启用 / 暂停操控 (Back + Start)", null, (_, _) =>
         {
             bool currentlyEnabled = Engine.CurrentStatus == CompanionStatus.Enabled;
@@ -325,8 +405,8 @@ public partial class App : Application
         {
             Checked = Config.Settings.ShareVoiceSettings.Enabled
         };
-        var kbItem = new ToolStripMenuItem("虚拟键盘", null, (_, _) => ((IVirtualKeyboardController)_keyboardWindow!).Show());
-        var helpItem = new ToolStripMenuItem("按键浮窗", null, (_, _) => _helpWindow?.ToggleOverlay());
+        var kbItem = new ToolStripMenuItem("虚拟键盘", null, (_, _) => _lazyKeyboard.Show());
+        var helpItem = new ToolStripMenuItem("按键浮窗", null, (_, _) => EnsureHelpWindow().ToggleOverlay());
         var openItem = new ToolStripMenuItem("打开 Orbit", null, (_, _) => OpenSettingsWindow());
         var exitItem = new ToolStripMenuItem("退出", null, (_, _) => ExitApplication());
 
@@ -340,6 +420,7 @@ public partial class App : Application
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
 
+        _lastTrayIconStatus = Engine.CurrentStatus;
         _trayIcon = new NotifyIcon
         {
             Icon = IconGenerator.CreateTrayIcon(Engine.CurrentStatus),
@@ -360,9 +441,13 @@ public partial class App : Application
         {
             if (_trayIcon == null) return;
 
-            var oldIcon = _trayIcon.Icon;
-            _trayIcon.Icon = IconGenerator.CreateTrayIcon(status);
-            oldIcon?.Dispose();
+            if (_lastTrayIconStatus != status)
+            {
+                _lastTrayIconStatus = status;
+                var oldIcon = _trayIcon.Icon;
+                _trayIcon.Icon = IconGenerator.CreateTrayIcon(status);
+                oldIcon?.Dispose();
+            }
 
             string statusZh = status switch
             {
@@ -374,7 +459,7 @@ public partial class App : Application
                 _ => status.ToString()
             };
 
-            string tooltip = $"Orbit · {statusZh}";
+            string tooltip = $"Orbit {AppVersionShort} · {statusZh}";
             _trayIcon.Text = tooltip.Length > 63 ? tooltip[..63] : tooltip;
             if (_statusMenuItem != null)
                 _statusMenuItem.Text = tooltip;
@@ -392,11 +477,25 @@ public partial class App : Application
         });
     }
 
+    internal SpiralKeyboardWindow EnsureKeyboardWindow()
+    {
+        if (_keyboardWindow == null)
+            _keyboardWindow = new SpiralKeyboardWindow(Config, InputSimulator);
+        return _keyboardWindow;
+    }
+
+    private HelpOverlayWindow EnsureHelpWindow()
+    {
+        if (_helpWindow == null)
+            _helpWindow = new HelpOverlayWindow(Config, Engine);
+        return _helpWindow;
+    }
+
     public void OpenSettingsWindow()
     {
         if (_settingsWindow == null || !_settingsWindow.IsLoaded)
         {
-            _settingsWindow = new MainWindow(Config, Engine, WindowTracker, _keyboardWindow!, ShareVoice);
+            _settingsWindow = new MainWindow(Config, Engine, WindowTracker, _lazyKeyboard, ShareVoice);
             MainWindow = _settingsWindow;
             _settingsWindow.Closed += (_, _) => _settingsWindow = null;
             _settingsWindow.Show();
@@ -416,7 +515,10 @@ public partial class App : Application
 
     public void ExitApplication()
     {
+        OrbitLogger.Info("App", "Orbit exiting cleanly");
         Engine.Stop();
+        _poller?.Dispose();
+        WindowTracker?.Dispose();
         ShareVoice?.Dispose();
         _deviceHotplugSink?.Dispose();
         if (_trayIcon != null)
@@ -428,16 +530,20 @@ public partial class App : Application
         _keyboardWindow?.Close();
         _helpWindow?.Close();
         _settingsWindow?.Close();
+        OrbitLogger.Shutdown();
         Shutdown();
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
         Engine?.Dispose();
+        _poller?.Dispose();
+        WindowTracker?.Dispose();
         ShareVoice?.Dispose();
         _deviceHotplugSink?.Dispose();
         _showSettingsEvent?.Dispose();
         _singleInstanceMutex?.Dispose();
+        OrbitLogger.Shutdown();
         base.OnExit(e);
     }
 
@@ -470,6 +576,92 @@ public partial class App : Application
         public void Dispose()
         {
             if (Handle != IntPtr.Zero) DestroyHandle();
+        }
+    }
+
+    private sealed class LazyVirtualKeyboardController : IVirtualKeyboardController
+    {
+        private readonly App _app;
+        private volatile bool _isVisible;
+        private volatile bool _isShiftActive;
+        private volatile bool _isAltGrActive;
+
+        public LazyVirtualKeyboardController(App app)
+        {
+            _app = app;
+        }
+
+        public bool IsVisible => _app._keyboardWindow is IVirtualKeyboardController vk ? vk.IsVisible : _isVisible;
+
+        public bool IsShiftActive
+        {
+            get => _app._keyboardWindow is IVirtualKeyboardController vk ? vk.IsShiftActive : _isShiftActive;
+            set
+            {
+                _isShiftActive = value;
+                if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                    vk.IsShiftActive = value;
+            }
+        }
+
+        public bool IsAltGrActive
+        {
+            get => _app._keyboardWindow is IVirtualKeyboardController vk ? vk.IsAltGrActive : _isAltGrActive;
+            set
+            {
+                _isAltGrActive = value;
+                if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                    vk.IsAltGrActive = value;
+            }
+        }
+
+        public void Show()
+        {
+            _isVisible = true;
+            if (_app._keyboardWindow is IVirtualKeyboardController existing)
+            {
+                existing.Show();
+                return;
+            }
+
+            _app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, () =>
+            {
+                IVirtualKeyboardController vk = _app.EnsureKeyboardWindow();
+                vk.IsShiftActive = _isShiftActive;
+                vk.IsAltGrActive = _isAltGrActive;
+                vk.Show();
+            });
+        }
+
+        public void Hide()
+        {
+            _isVisible = false;
+            if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                vk.Hide();
+        }
+
+        public void UpdateStick(StickVector stick, double dtSeconds)
+        {
+            if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                vk.UpdateStick(stick, dtSeconds);
+        }
+
+        public void StepSelection(int dx, int dy)
+        {
+            if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                vk.StepSelection(dx, dy);
+        }
+
+        public void SelectHighlightedKey()
+        {
+            if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                vk.SelectHighlightedKey();
+        }
+
+        public void CycleLanguage()
+        {
+            if (_app._keyboardWindow is IVirtualKeyboardController vk)
+                vk.CycleLanguage();
         }
     }
 }

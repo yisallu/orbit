@@ -8,14 +8,12 @@
         Background="Transparent"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize">
-    <Border CornerRadius="18"
-            Background="#11151E"
-            BorderBrush="#2A344A"
-            BorderThickness="1.5"
-            Margin="10">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.6" Color="Black"/>
-        </Border.Effect>
+    <Border CornerRadius="22" Background="#14000000" Margin="4" Padding="3">
+        <Border CornerRadius="20" Background="#28000000" Padding="3">
+            <Border CornerRadius="18"
+                    Background="#11151E"
+                    BorderBrush="#2A344A"
+                    BorderThickness="1.5">
 
         <Grid Margin="20">
             <Grid.RowDefinitions>
@@ -69,5 +67,7 @@
                 </ScrollViewer>
             </Border>
         </Grid>
+            </Border>
+        </Border>
     </Border>
 </Window>

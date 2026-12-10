@@ -10,15 +10,13 @@
         ShowInTaskbar="False"
         ResizeMode="NoResize"
         Focusable="False">
-    <Border CornerRadius="18"
-            Background="#EE0E121B"
-            BorderBrush="#2E3B52"
-            BorderThickness="1.5"
-            Padding="20"
-            Margin="10">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="24" ShadowDepth="4" Opacity="0.6" Color="Black"/>
-        </Border.Effect>
+    <Border CornerRadius="22" Background="#14000000" Margin="4" Padding="3">
+        <Border CornerRadius="20" Background="#28000000" Padding="3">
+            <Border CornerRadius="18"
+                    Background="#EE0E121B"
+                    BorderBrush="#2E3B52"
+                    BorderThickness="1.5"
+                    Padding="20">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -54,5 +52,7 @@
                 </Border>
             </Grid>
         </Grid>
+            </Border>
+        </Border>
     </Border>
 </Window>

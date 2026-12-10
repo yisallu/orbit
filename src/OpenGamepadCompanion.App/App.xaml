@@ -57,11 +57,9 @@
                             <Ellipse x:Name="Knob"
                                      Width="20" Height="20"
                                      Fill="#FFFFFF"
-                                     HorizontalAlignment="Left">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect BlurRadius="3" ShadowDepth="1" Opacity="0.35" Color="Black"/>
-                                </Ellipse.Effect>
-                            </Ellipse>
+                                     Stroke="#26000000"
+                                     StrokeThickness="0.75"
+                                     HorizontalAlignment="Left"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
@@ -113,12 +111,8 @@
                                                 <Ellipse x:Name="ThumbCircle"
                                                          Width="16" Height="16"
                                                          Fill="#FFFFFF"
-                                                         Stroke="#20000000"
-                                                         StrokeThickness="0.5">
-                                                    <Ellipse.Effect>
-                                                        <DropShadowEffect BlurRadius="4" ShadowDepth="1" Opacity="0.45" Color="Black"/>
-                                                    </Ellipse.Effect>
-                                                </Ellipse>
+                                                         Stroke="#38000000"
+                                                         StrokeThickness="0.8"/>
                                             </ControlTemplate>
                                         </Thumb.Template>
                                     </Thumb>

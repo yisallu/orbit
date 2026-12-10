@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using OpenGamepadCompanion.Core.Diagnostics;
 using OpenGamepadCompanion.Core.Models;
 
 namespace OpenGamepadCompanion.Core.Input;
@@ -84,14 +85,40 @@ public sealed class SendInputSimulator : IInputSimulator
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, ref INPUT pInputs, int cbSize);
+
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    private static readonly int InputStructSize = Marshal.SizeOf<INPUT>();
+
+    private long _lastFailureLogMs = -10_000;
+    private int _suppressedFailureCount;
+
+    private void LogSendFailure(string op, uint sentCount)
+    {
+        if (sentCount > 0)
+            return;
+
+        int err = Marshal.GetLastWin32Error();
+        long now = Environment.TickCount64;
+        if (now - _lastFailureLogMs < 3000)
+        {
+            Interlocked.Increment(ref _suppressedFailureCount);
+            return;
+        }
+
+        _lastFailureLogMs = now;
+        int suppressed = Interlocked.Exchange(ref _suppressedFailureCount, 0);
+        OrbitLogger.Warn("SendInput", $"SendInput({op}) failed (returned 0, win32Err={err}, suppressed={suppressed})");
+    }
 
     public void KeyDown(Keys key) => SendKey(key, up: false);
 
     public void KeyUp(Keys key) => SendKey(key, up: true);
 
-    private static void SendKey(Keys key, bool up)
+    private void SendKey(Keys key, bool up)
     {
         ushort vk = (ushort)((int)key & 0xFFFF);
         if (vk == 0)
@@ -115,7 +142,8 @@ public sealed class SendInputSimulator : IInputSimulator
                 }
             }
         };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        uint sent = SendInput(1, ref input, InputStructSize);
+        LogSendFailure(up ? $"KeyUp:{key}" : $"KeyDown:{key}", sent);
     }
 
     public void SendUnicodeText(string text)
@@ -143,7 +171,8 @@ public sealed class SendInputSimulator : IInputSimulator
                 }
             });
         }
-        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>());
+        uint sent = SendInput((uint)inputs.Count, inputs.ToArray(), InputStructSize);
+        LogSendFailure("UnicodeText", sent);
     }
 
     public void MouseButton(MouseButtonTarget button, bool down)
@@ -181,7 +210,8 @@ public sealed class SendInputSimulator : IInputSimulator
                 mi = new MOUSEINPUT { dwFlags = flags, mouseData = data }
             }
         };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        uint sent = SendInput(1, ref input, InputStructSize);
+        LogSendFailure($"MouseButton:{button}:{(down ? "Down" : "Up")}", sent);
     }
 
     public void MouseMoveRelative(int dx, int dy)
@@ -197,7 +227,8 @@ public sealed class SendInputSimulator : IInputSimulator
                 mi = new MOUSEINPUT { dx = dx, dy = dy, dwFlags = MOUSEEVENTF_MOVE }
             }
         };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        uint sent = SendInput(1, ref input, InputStructSize);
+        LogSendFailure("MouseMove", sent);
     }
 
     public void MouseScrollVertical(int delta)
@@ -217,7 +248,8 @@ public sealed class SendInputSimulator : IInputSimulator
                 }
             }
         };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        uint sent = SendInput(1, ref input, InputStructSize);
+        LogSendFailure("MouseScroll", sent);
     }
 
     private static bool IsExtendedKey(Keys key) => key is

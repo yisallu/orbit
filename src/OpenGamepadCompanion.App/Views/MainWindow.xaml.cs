@@ -7,6 +7,7 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using OpenGamepadCompanion.App.Assets;
 using OpenGamepadCompanion.Core.Config;
+using OpenGamepadCompanion.Core.Diagnostics;
 using OpenGamepadCompanion.Core.Engine;
 using OpenGamepadCompanion.Core.Input;
 using OpenGamepadCompanion.Core.Models;
@@ -40,9 +41,12 @@ public partial class MainWindow : Window
     private readonly ConfigManager _config;
     private readonly CompanionEngine _engine;
     private readonly ActiveWindowTracker _windowTracker;
-    private readonly SpiralKeyboardWindow _keyboardWindow;
+    private readonly IVirtualKeyboardController _keyboardWindow;
     private readonly XboxShareVoiceService _shareVoice;
     private readonly DispatcherTimer _liveTimer;
+
+    private static readonly TimeSpan ActiveTelemetryInterval = TimeSpan.FromMilliseconds(40);
+    private static readonly TimeSpan IdleTelemetryInterval = TimeSpan.FromMilliseconds(125);
 
     private bool _loadingUi;
     private int _currentNavIndex;
@@ -52,15 +56,46 @@ public partial class MainWindow : Window
     private PadControl? _hoveredControl;
 
     private readonly Dictionary<PadControl, Shape> _diagramParts = new();
+    private readonly Dictionary<PadControl, bool> _diagramPartPressed = new();
     private Ellipse? _leftStickDiagramDot;
     private Ellipse? _rightStickDiagramDot;
     private Ellipse? _leftRadarLiveDot;
     private Ellipse? _rightRadarLiveDot;
 
-    private static readonly SolidColorBrush AppleBlueBrush = new(Color.FromRgb(10, 132, 255));
-    private static readonly SolidColorBrush AppleGreenBrush = new(Color.FromRgb(48, 209, 88));
-    private static readonly SolidColorBrush ApplePrimaryText = new(Color.FromRgb(245, 245, 247));
-    private static readonly SolidColorBrush AppleSecondaryText = new(Color.FromRgb(152, 152, 159));
+    // Dirty-tracking snapshots to ensure zero WPF visual invalidations when idle
+    private CompanionStatus? _lastUiStatus;
+    private string? _lastUiProfileTitle;
+    private bool _lastShareVoiceHardware;
+    private int _lastShareVoiceControllers = -1;
+    private int _lastShareVoiceTriggers = -1;
+    private float _lastDiagramLeftX = float.NaN;
+    private float _lastDiagramLeftY = float.NaN;
+    private float _lastDiagramRightX = float.NaN;
+    private float _lastDiagramRightY = float.NaN;
+    private float _lastRadarLeftX = float.NaN;
+    private float _lastRadarLeftY = float.NaN;
+    private float _lastRadarRightX = float.NaN;
+    private float _lastRadarRightY = float.NaN;
+    private NormalizedPadState? _lastUiPadRef;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b, byte a = 255)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static readonly SolidColorBrush AppleBlueBrush = CreateFrozenBrush(10, 132, 255);
+    private static readonly SolidColorBrush AppleGreenBrush = CreateFrozenBrush(48, 209, 88);
+    private static readonly SolidColorBrush ApplePrimaryText = CreateFrozenBrush(245, 245, 247);
+    private static readonly SolidColorBrush AppleSecondaryText = CreateFrozenBrush(152, 152, 159);
+    private static readonly SolidColorBrush StatusDisconnectedBrush = CreateFrozenBrush(110, 110, 115);
+    private static readonly SolidColorBrush StatusPausedBrush = CreateFrozenBrush(255, 159, 10);
+    private static readonly SolidColorBrush DiagramIdleFillBrush = CreateFrozenBrush(44, 44, 52);
+    private static readonly SolidColorBrush DiagramIdleStrokeBrush = CreateFrozenBrush(82, 82, 94);
+    private static readonly SolidColorBrush RowHoverBrush = CreateFrozenBrush(44, 44, 52);
+    private static readonly SolidColorBrush CardIdleBrush = CreateFrozenBrush(34, 34, 39);
+    private static readonly SolidColorBrush CardHoverBrush = CreateFrozenBrush(42, 42, 49);
 
     private static readonly (PadControl Ctrl, string KeyBadge, string Label)[] LeftColumnControls =
     [
@@ -93,7 +128,7 @@ public partial class MainWindow : Window
         ConfigManager config,
         CompanionEngine engine,
         ActiveWindowTracker windowTracker,
-        SpiralKeyboardWindow keyboardWindow,
+        IVirtualKeyboardController keyboardWindow,
         XboxShareVoiceService shareVoice)
     {
         _loadingUi = true;
@@ -112,12 +147,32 @@ public partial class MainWindow : Window
         RenderVelocityCurve();
         RenderDeadzoneRadars();
 
-        _liveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        _liveTimer = new DispatcherTimer { Interval = IdleTelemetryInterval };
         _liveTimer.Tick += (_, _) => UpdateLiveTelemetry();
-        _liveTimer.Start();
 
+        StateChanged += (_, _) => UpdateTelemetryTimerRunning();
+        IsVisibleChanged += (_, _) => UpdateTelemetryTimerRunning();
         Closed += (_, _) => _liveTimer.Stop();
+        UpdateTelemetryTimerRunning();
+        UpdateLiveTelemetry();
         _loadingUi = false;
+    }
+
+    private void UpdateTelemetryTimerRunning()
+    {
+        bool shouldRun = IsVisible && WindowState != WindowState.Minimized;
+        if (shouldRun)
+        {
+            if (!_liveTimer.IsEnabled)
+            {
+                _liveTimer.Start();
+                UpdateLiveTelemetry();
+            }
+        }
+        else if (_liveTimer.IsEnabled)
+        {
+            _liveTimer.Stop();
+        }
     }
 
     private void InitializeIconsAndControls()
@@ -179,6 +234,10 @@ public partial class MainWindow : Window
         StyleSidebarRow(NavBtnFeel, VectorIcons.MotionCurve, "摇杆与指针", null, index == 1);
         StyleSidebarRow(NavBtnApps, VectorIcons.AppsGrid, "应用专属", _config.Profiles.Count.ToString(), index == 2);
         StyleSidebarRow(NavBtnSystem, VectorIcons.SettingsSliders, "通用设置", null, index == 3);
+
+        _lastUiPadRef = null;
+        if (_liveTimer != null && _liveTimer.IsEnabled)
+            UpdateLiveTelemetry();
     }
 
     private static void StyleSidebarRow(Button btn, string icon, string title, string? badge, bool active)
@@ -356,7 +415,7 @@ public partial class MainWindow : Window
 
         rowBorder.MouseEnter += (_, _) =>
         {
-            rowBorder.Background = new SolidColorBrush(Color.FromRgb(44, 44, 52));
+            rowBorder.Background = RowHoverBrush;
             SetDiagramHighlight(ctrl, true);
         };
         rowBorder.MouseLeave += (_, _) =>
@@ -388,6 +447,12 @@ public partial class MainWindow : Window
     {
         ControllerBlueprintCanvas.Children.Clear();
         _diagramParts.Clear();
+        _diagramPartPressed.Clear();
+        _lastDiagramLeftX = float.NaN;
+        _lastDiagramLeftY = float.NaN;
+        _lastDiagramRightX = float.NaN;
+        _lastDiagramRightY = float.NaN;
+        _lastUiPadRef = null;
 
         // Top Triggers LT / RT
         AddDiagramRect(64, 24, 38, 16, 6, PadControl.LeftTrigger);
@@ -452,8 +517,8 @@ public partial class MainWindow : Window
         {
             Width = diameter,
             Height = diameter,
-            Fill = new SolidColorBrush(Color.FromRgb(44, 44, 52)),
-            Stroke = new SolidColorBrush(Color.FromRgb(82, 82, 94)),
+            Fill = DiagramIdleFillBrush,
+            Stroke = DiagramIdleStrokeBrush,
             StrokeThickness = 1.4,
             Cursor = Cursors.Hand
         };
@@ -462,6 +527,7 @@ public partial class MainWindow : Window
         Canvas.SetTop(el, cy - diameter / 2);
         ControllerBlueprintCanvas.Children.Add(el);
         _diagramParts[ctrl] = el;
+        _diagramPartPressed[ctrl] = false;
     }
 
     private void AddDiagramRect(double x, double y, double w, double h, double radius, PadControl ctrl)
@@ -472,8 +538,8 @@ public partial class MainWindow : Window
             Height = h,
             RadiusX = radius,
             RadiusY = radius,
-            Fill = new SolidColorBrush(Color.FromRgb(44, 44, 52)),
-            Stroke = new SolidColorBrush(Color.FromRgb(82, 82, 94)),
+            Fill = DiagramIdleFillBrush,
+            Stroke = DiagramIdleStrokeBrush,
             StrokeThickness = 1.4,
             Cursor = Cursors.Hand
         };
@@ -482,6 +548,7 @@ public partial class MainWindow : Window
         Canvas.SetTop(r, y);
         ControllerBlueprintCanvas.Children.Add(r);
         _diagramParts[ctrl] = r;
+        _diagramPartPressed[ctrl] = false;
     }
 
     private void AddDiagramLabeledButton(double cx, double cy, double diameter, string letter, PadControl ctrl)
@@ -517,12 +584,13 @@ public partial class MainWindow : Window
         _hoveredControl = highlight ? ctrl : null;
         if (_diagramParts.TryGetValue(ctrl, out var part))
         {
-            part.Fill = highlight
+            bool pressed = _diagramPartPressed.TryGetValue(ctrl, out bool isDown) && isDown;
+            part.Fill = (highlight || pressed)
                 ? AppleBlueBrush
-                : new SolidColorBrush(Color.FromRgb(44, 44, 52));
+                : DiagramIdleFillBrush;
             part.Stroke = highlight
                 ? Brushes.White
-                : new SolidColorBrush(Color.FromRgb(82, 82, 94));
+                : DiagramIdleStrokeBrush;
         }
     }
 
@@ -655,16 +723,40 @@ public partial class MainWindow : Window
         ToggleShareTapMode.IsChecked = s.ShareVoiceSettings.TapToggleMode;
 
         UpdateShareVoiceSubtitle();
+        UpdateAboutInfo();
         UpdateFeelReadouts();
         UpdateListButtonBadges();
         _loadingUi = false;
     }
 
+    private void UpdateAboutInfo()
+    {
+        if (AboutVersionBadge == null || AboutRuntimeDesc == null || AboutLogPathText == null)
+            return;
+
+        AboutVersionBadge.Text = string.IsNullOrEmpty(App.BuildTimestamp)
+            ? App.AppVersionShort
+            : $"{App.AppVersionShort} · {App.BuildTimestamp}";
+
+        string adminLabel = StartupManager.IsRunningAsAdministrator() ? "管理员权限" : "标准权限";
+        AboutRuntimeDesc.Text = $"{adminLabel} · 自适应 240Hz 低功耗引擎 · PID {Environment.ProcessId}";
+        AboutLogPathText.Text = OrbitLogger.LogFilePath ?? Path.Combine(_config.ConfigDirectory, "logs", "orbit.log");
+    }
+
     private void UpdateShareVoiceSubtitle()
     {
         if (ShareVoiceDriverDesc == null || _shareVoice == null) return;
-        string mode = _shareVoice.IsHardwareMode ? "硬件级直通 (Interception 已就绪)" : "兼容模式 (重启系统后启用硬件直通)";
-        ShareVoiceDriverDesc.Text = $"引擎：{mode} · XUSB 手柄 {_shareVoice.ActiveControllerCount} 台 · 本次累计触发 {_shareVoice.TriggerCount} 次";
+        bool hw = _shareVoice.IsHardwareMode;
+        int cnt = _shareVoice.ActiveControllerCount;
+        int triggers = _shareVoice.TriggerCount;
+        if (hw == _lastShareVoiceHardware && cnt == _lastShareVoiceControllers && triggers == _lastShareVoiceTriggers)
+            return;
+
+        _lastShareVoiceHardware = hw;
+        _lastShareVoiceControllers = cnt;
+        _lastShareVoiceTriggers = triggers;
+        string mode = hw ? "硬件级直通 (Interception 已就绪)" : "兼容模式 (重启系统后启用硬件直通)";
+        ShareVoiceDriverDesc.Text = $"引擎：{mode} · XUSB 手柄 {cnt} 台 · 本次累计触发 {triggers} 次";
     }
 
     private void UpdateFeelReadouts()
@@ -736,6 +828,11 @@ public partial class MainWindow : Window
         if (LeftRadarCanvas == null || RightRadarCanvas == null) return;
         _leftRadarLiveDot = DrawSingleRadar(LeftRadarCanvas, SliderLeftDz.Value / 32767.0);
         _rightRadarLiveDot = DrawSingleRadar(RightRadarCanvas, SliderRightDz.Value / 32767.0);
+        _lastRadarLeftX = float.NaN;
+        _lastRadarLeftY = float.NaN;
+        _lastRadarRightX = float.NaN;
+        _lastRadarRightY = float.NaN;
+        _lastUiPadRef = null;
     }
 
     private static Ellipse DrawSingleRadar(Canvas canvas, double dzFraction)
@@ -911,8 +1008,8 @@ public partial class MainWindow : Window
             grid.Children.Add(rightStack);
             card.Child = grid;
 
-            card.MouseEnter += (_, _) => card.Background = new SolidColorBrush(Color.FromRgb(42, 42, 49));
-            card.MouseLeave += (_, _) => card.Background = new SolidColorBrush(Color.FromRgb(34, 34, 39));
+            card.MouseEnter += (_, _) => card.Background = CardHoverBrush;
+            card.MouseLeave += (_, _) => card.Background = CardIdleBrush;
             card.MouseLeftButtonUp += (_, _) =>
             {
                 _selectedProfile = profile;
@@ -942,61 +1039,127 @@ public partial class MainWindow : Window
     }
 
     // =========================================================================
-    // LIVE TELEMETRY
+    // LIVE TELEMETRY (STRICT STATE-DIFFING -> ZERO REDRAWS WHEN IDLE)
     // =========================================================================
     private void UpdateLiveTelemetry()
     {
-        var pad = _engine.LastPadState;
+        if (!IsVisible || WindowState == WindowState.Minimized)
+            return;
+
         var st = _engine.CurrentStatus;
-
-        StatusPulseDot.Fill = st switch
+        if (_lastUiStatus != st)
         {
-            CompanionStatus.Enabled => AppleGreenBrush,
-            CompanionStatus.Disconnected => new SolidColorBrush(Color.FromRgb(110, 110, 115)),
-            _ => new SolidColorBrush(Color.FromRgb(255, 159, 10))
-        };
+            _lastUiStatus = st;
+            StatusPulseDot.Fill = st switch
+            {
+                CompanionStatus.Enabled => AppleGreenBrush,
+                CompanionStatus.Disconnected => StatusDisconnectedBrush,
+                _ => StatusPausedBrush
+            };
 
-        SidebarStatusText.Text = st switch
+            SidebarStatusText.Text = st switch
+            {
+                CompanionStatus.Enabled => "手柄操控中",
+                CompanionStatus.Disconnected => "等待手柄连接",
+                CompanionStatus.DisabledFullscreen => "全屏自动暂停",
+                _ => "已暂停操控"
+            };
+
+            bool switchChecked = st is not (CompanionStatus.DisabledManual or CompanionStatus.DisabledPerProcess);
+            if (MasterEnableSwitch.IsChecked != switchChecked)
+                MasterEnableSwitch.IsChecked = switchChecked;
+        }
+
+        string profileTitle = _engine.ActiveProfileTitle;
+        if (!string.Equals(_lastUiProfileTitle, profileTitle, StringComparison.Ordinal))
         {
-            CompanionStatus.Enabled => "手柄操控中",
-            CompanionStatus.Disconnected => "等待手柄连接",
-            CompanionStatus.DisabledFullscreen => "全屏自动暂停",
-            _ => "已暂停操控"
-        };
+            _lastUiProfileTitle = profileTitle;
+            SidebarProfileText.Text = $"生效：{profileTitle}";
+        }
 
-        SidebarProfileText.Text = $"生效：{_engine.ActiveProfileTitle}";
-        MasterEnableSwitch.IsChecked = st is not (CompanionStatus.DisabledManual or CompanionStatus.DisabledPerProcess);
         if (_currentNavIndex == 3)
             UpdateShareVoiceSubtitle();
 
-        if (_leftStickDiagramDot != null)
-        {
-            Canvas.SetLeft(_leftStickDiagramDot, 81 + pad.LeftStick.X * 11);
-            Canvas.SetTop(_leftStickDiagramDot, 109 - pad.LeftStick.Y * 11);
-        }
-        if (_rightStickDiagramDot != null)
-        {
-            Canvas.SetLeft(_rightStickDiagramDot, 181 + pad.RightStick.X * 11);
-            Canvas.SetTop(_rightStickDiagramDot, 151 - pad.RightStick.Y * 11);
-        }
-        if (_leftRadarLiveDot != null)
-        {
-            Canvas.SetLeft(_leftRadarLiveDot, 58 + pad.LeftStick.X * 48);
-            Canvas.SetTop(_leftRadarLiveDot, 58 - pad.LeftStick.Y * 48);
-        }
-        if (_rightRadarLiveDot != null)
-        {
-            Canvas.SetLeft(_rightRadarLiveDot, 58 + pad.RightStick.X * 48);
-            Canvas.SetTop(_rightRadarLiveDot, 58 - pad.RightStick.Y * 48);
-        }
+        var pad = _engine.LastPadState;
+        bool padChanged = !ReferenceEquals(pad, _lastUiPadRef);
+        bool hasLiveInput = pad.IsConnected &&
+                            (pad.RawButtons != 0 ||
+                             pad.LeftTriggerDigital ||
+                             pad.RightTriggerDigital ||
+                             pad.LeftStick.X != 0f || pad.LeftStick.Y != 0f ||
+                             pad.RightStick.X != 0f || pad.RightStick.Y != 0f);
+
+        TimeSpan desiredInterval = (hasLiveInput && _currentNavIndex is 0 or 1)
+            ? ActiveTelemetryInterval
+            : IdleTelemetryInterval;
+        if (_liveTimer.Interval != desiredInterval)
+            _liveTimer.Interval = desiredInterval;
+
+        if (!padChanged)
+            return;
+
+        _lastUiPadRef = pad;
 
         if (_currentNavIndex == 0)
         {
+            if (_leftStickDiagramDot != null &&
+                (MathF.Abs(pad.LeftStick.X - _lastDiagramLeftX) > 0.002f ||
+                 MathF.Abs(pad.LeftStick.Y - _lastDiagramLeftY) > 0.002f ||
+                 float.IsNaN(_lastDiagramLeftX)))
+            {
+                _lastDiagramLeftX = pad.LeftStick.X;
+                _lastDiagramLeftY = pad.LeftStick.Y;
+                Canvas.SetLeft(_leftStickDiagramDot, 81 + pad.LeftStick.X * 11);
+                Canvas.SetTop(_leftStickDiagramDot, 109 - pad.LeftStick.Y * 11);
+            }
+
+            if (_rightStickDiagramDot != null &&
+                (MathF.Abs(pad.RightStick.X - _lastDiagramRightX) > 0.002f ||
+                 MathF.Abs(pad.RightStick.Y - _lastDiagramRightY) > 0.002f ||
+                 float.IsNaN(_lastDiagramRightX)))
+            {
+                _lastDiagramRightX = pad.RightStick.X;
+                _lastDiagramRightY = pad.RightStick.Y;
+                Canvas.SetLeft(_rightStickDiagramDot, 181 + pad.RightStick.X * 11);
+                Canvas.SetTop(_rightStickDiagramDot, 151 - pad.RightStick.Y * 11);
+            }
+
             foreach (var (ctrl, shape) in _diagramParts)
             {
-                if (_hoveredControl == ctrl) continue;
                 bool down = pad.IsConnected && pad.IsControlDown(ctrl);
-                shape.Fill = down ? AppleBlueBrush : new SolidColorBrush(Color.FromRgb(44, 44, 52));
+                bool prevDown = _diagramPartPressed.TryGetValue(ctrl, out bool prev) && prev;
+                if (down == prevDown)
+                    continue;
+
+                _diagramPartPressed[ctrl] = down;
+                if (_hoveredControl == ctrl)
+                    continue;
+
+                shape.Fill = down ? AppleBlueBrush : DiagramIdleFillBrush;
+            }
+        }
+        else if (_currentNavIndex == 1)
+        {
+            if (_leftRadarLiveDot != null &&
+                (MathF.Abs(pad.LeftStick.X - _lastRadarLeftX) > 0.002f ||
+                 MathF.Abs(pad.LeftStick.Y - _lastRadarLeftY) > 0.002f ||
+                 float.IsNaN(_lastRadarLeftX)))
+            {
+                _lastRadarLeftX = pad.LeftStick.X;
+                _lastRadarLeftY = pad.LeftStick.Y;
+                Canvas.SetLeft(_leftRadarLiveDot, 58 + pad.LeftStick.X * 48);
+                Canvas.SetTop(_leftRadarLiveDot, 58 - pad.LeftStick.Y * 48);
+            }
+
+            if (_rightRadarLiveDot != null &&
+                (MathF.Abs(pad.RightStick.X - _lastRadarRightX) > 0.002f ||
+                 MathF.Abs(pad.RightStick.Y - _lastRadarRightY) > 0.002f ||
+                 float.IsNaN(_lastRadarRightX)))
+            {
+                _lastRadarRightX = pad.RightStick.X;
+                _lastRadarRightY = pad.RightStick.Y;
+                Canvas.SetLeft(_rightRadarLiveDot, 58 + pad.RightStick.X * 48);
+                Canvas.SetTop(_rightRadarLiveDot, 58 - pad.RightStick.Y * 48);
             }
         }
     }
@@ -1047,9 +1210,9 @@ public partial class MainWindow : Window
     private void OnPreviewKeyboardClick(object sender, RoutedEventArgs e)
     {
         if (_keyboardWindow.IsVisible)
-            ((IVirtualKeyboardController)_keyboardWindow).Hide();
+            _keyboardWindow.Hide();
         else
-            ((IVirtualKeyboardController)_keyboardWindow).Show();
+            _keyboardWindow.Show();
     }
 
     private void OnMinimizeTrayClick(object sender, RoutedEventArgs e) => Close();
@@ -1293,5 +1456,28 @@ public partial class MainWindow : Window
             FileName = _config.ConfigDirectory,
             UseShellExecute = true
         });
+    }
+
+    private void OnOpenLogFileClick(object sender, RoutedEventArgs e)
+    {
+        string logPath = OrbitLogger.LogFilePath ?? Path.Combine(_config.ConfigDirectory, "logs", "orbit.log");
+        if (File.Exists(logPath))
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = logPath,
+                UseShellExecute = true
+            });
+            return;
+        }
+
+        string logDir = Path.GetDirectoryName(logPath) ?? _config.ConfigDirectory;
+        Directory.CreateDirectory(logDir);
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = logDir,
+            UseShellExecute = true
+        });
+        StatusToastText.Text = "已打开日志目录";
     }
 }

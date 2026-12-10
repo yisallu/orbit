@@ -11,16 +11,12 @@
         ResizeMode="NoResize"
         Focusable="False">
     <Border x:Name="OuterGlassBorder"
-            CornerRadius="20"
+            Margin="8"
+            CornerRadius="18"
             Background="#F00D1017"
-            BorderBrush="#2A364F"
+            BorderBrush="#334155"
             BorderThickness="1.5"
-            Margin="12"
             Padding="16,12,16,12">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.68" Color="Black"/>
-        </Border.Effect>
-
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="20"/>

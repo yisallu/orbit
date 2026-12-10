@@ -166,6 +166,7 @@ public static class KeyNameResolver
             "Display clone desktop" => "显示克隆桌面",
             "Minimize all windows" => "最小化所有窗口",
             "Open Task Switcher (Ctrl+Alt+Tab)" => "打开任务切换 (Ctrl+Alt+Tab)",
+            "Tab Bar Close / Task Switcher" => "标签栏关标签 / 任务切换",
             "Volume up" => "音量增大",
             "Volume down" => "音量减小",
             "Volume mute" => "音量静音",

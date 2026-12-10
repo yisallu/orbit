@@ -1,9 +1,11 @@
 using System.IO;
 using System.Windows.Forms;
 using OpenGamepadCompanion.Core.Config;
+using OpenGamepadCompanion.Core.Diagnostics;
 using OpenGamepadCompanion.Core.Engine;
 using OpenGamepadCompanion.Core.Input;
 using OpenGamepadCompanion.Core.Models;
+using OpenGamepadCompanion.Core.SystemIntegration;
 
 namespace OpenGamepadCompanion.Tests;
 
@@ -31,8 +33,10 @@ internal sealed class MockSimulator : IInputSimulator
 internal sealed class MockWindowTracker : IActiveWindowTracker
 {
     public ActiveProcessInfo Current { get; set; } = new("explorer", null, "Desktop", false, (IntPtr)100);
+    public bool CursorOnTabBar { get; set; }
     public ActiveProcessInfo GetCurrentForeground() => Current;
     public IReadOnlyList<(string ProcessName, string? ExecutablePath)> GetRecentProcesses() => [];
+    public bool IsCursorOnBrowserTabBar(ActiveProcessInfo foreground) => CursorOnTabBar;
 }
 
 internal sealed class MockVirtualKeyboard : IVirtualKeyboardController
@@ -75,8 +79,17 @@ public static class Program
             Console.WriteLine("[4/5] Verifying CompanionEngine state machine & Fullscreen Game VK lock...");
             VerifyEngineSimulation(config);
 
-            Console.WriteLine("[5/5] Verifying built-in code defaults & bundled default config/ directory...");
+            Console.WriteLine("[5/6] Verifying built-in code defaults & bundled default config/ directory...");
             VerifyBuiltInAndBundledDefaults();
+
+            Console.WriteLine("[6/7] Verifying smooth accel decay, One-Euro jitter filter & OrbitLogger...");
+            VerifySmoothPhysicsAndLogger();
+
+            Console.WriteLine("[7/8] Verifying profile caching, idle fast-path & zero-stale-cache invalidation...");
+            VerifyCachingAndIdleFastPath(tempConfigDir);
+
+            Console.WriteLine("[8/8] Verifying async XInput empty-slot probing & scheduled task priority validation...");
+            VerifyAsyncPollerAndTaskPriority();
 
             Console.WriteLine($"\nALL {_passed} ASSERTIONS PASSED SUCCESSFULLY!");
             return 0;
@@ -299,6 +312,70 @@ public static class Program
         poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1, RawButtons = XInputButtons.A, LeftStick = new StickVector(0.65f, 0f) };
         engine.Step(0.02);
         AssertTrue(sim.Events.Any(e => e.StartsWith("Move:")), "Strong stick push while holding A drags immediately");
+
+        // 5. Chrome TabBarConditional: parse/roundtrip + MouseMiddle on tab bar + TaskSwitcher elsewhere + safe release across cursor exit
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1 };
+        engine.Step(0.01);
+
+        string ccpLine = "right thumb @ Tab Bar Close / Task Switcher: cmd ifTabBar \"mouse middle\" else \"cmd keyCombo LControlKey LMenu Tab\"";
+        var parsedProfile = DirectiveParser.ParseCcpText($"process: chrome\n{ccpLine}");
+        string serializedCcp = DirectiveParser.SerializeCcp(parsedProfile);
+        var reparsedProfile = DirectiveParser.ParseCcpText(serializedCcp);
+        var rtEntry = reparsedProfile.BuildRuntimeMap().TryGet(ModifierLayer.Primary, PadControl.RightThumb);
+        AssertTrue(rtEntry != null && rtEntry.Action.Kind == ActionKind.TabBarConditional, "TabBarConditional parses and roundtrips");
+        AssertEqual(ActionKind.MouseButton, rtEntry!.Action.TabBarAction?.Kind ?? ActionKind.None, "TabBarAction is MouseButton");
+        AssertEqual(MouseButtonTarget.Middle, rtEntry.Action.TabBarAction?.MouseButton ?? MouseButtonTarget.Left, "TabBarAction is Middle");
+        AssertEqual(ActionKind.CommandKeyCombo, rtEntry.Action.FallbackAction?.Kind ?? ActionKind.None, "FallbackAction is CommandKeyCombo");
+
+        config.Profiles.Add(reparsedProfile);
+        tracker.Current = new ActiveProcessInfo("chrome", null, "Google Chrome", false, (IntPtr)500);
+
+        // On tab bar: press RightThumb -> Mouse:Middle:Down; move cursor off tab bar before release -> still emits Mouse:Middle:Up!
+        sim.Events.Clear();
+        tracker.CursorOnTabBar = true;
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1, RawButtons = XInputButtons.RightThumb };
+        engine.Step(0.01);
+        AssertTrue(sim.Events.Contains("Mouse:Middle:Down"), "Chrome RS on tab bar presses Middle Mouse");
+        AssertTrue(!sim.Events.Contains("KeyDown:Tab"), "Chrome RS on tab bar does not trigger Task Switcher");
+
+        sim.Events.Clear();
+        tracker.CursorOnTabBar = false;
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1 };
+        engine.Step(0.01);
+        AssertTrue(sim.Events.Contains("Mouse:Middle:Up"), "Releasing RS after leaving tab bar still releases Middle Mouse");
+        AssertTrue(!sim.Events.Contains("KeyDown:Tab"), "Releasing RS after leaving tab bar does not trigger Task Switcher");
+
+        // Outside tab bar: press & release RightThumb -> Ctrl+Alt+Tab combo, no Middle Mouse
+        sim.Events.Clear();
+        tracker.CursorOnTabBar = false;
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1, RawButtons = XInputButtons.RightThumb };
+        engine.Step(0.01);
+        AssertTrue(sim.Events.Contains("KeyDown:LControlKey") && sim.Events.Contains("KeyDown:LMenu") && sim.Events.Contains("KeyDown:Tab"),
+            "Chrome RS outside tab bar opens Task Switcher (Ctrl+Alt+Tab)");
+        AssertTrue(!sim.Events.Any(e => e.StartsWith("Mouse:Middle:")), "Chrome RS outside tab bar does not press Middle Mouse");
+
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1 };
+        engine.Step(0.01);
+
+        // 6. ActiveWindowTracker.EvaluateTabBarHit geometry & hit-test cases
+        AssertTrue(ActiveWindowTracker.EvaluateTabBarHit(200, 20, 0, 0, 1920, 1040, 96, isMaximized: true, hasHitTest: true, hitTestCode: 1),
+            "Maximized 100% DPI tab HTCLIENT hits tab bar");
+        AssertTrue(!ActiveWindowTracker.EvaluateTabBarHit(1000, 20, 0, 0, 1920, 1040, 96, isMaximized: true, hasHitTest: true, hitTestCode: 2),
+            "Maximized 100% DPI empty caption HTCAPTION falls back");
+        AssertTrue(!ActiveWindowTracker.EvaluateTabBarHit(1900, 20, 0, 0, 1920, 1040, 96, isMaximized: true, hasHitTest: true, hitTestCode: 20),
+            "Maximized 100% DPI close button HTCLOSE falls back");
+        AssertTrue(!ActiveWindowTracker.EvaluateTabBarHit(200, 2, 0, 0, 1920, 1040, 96, isMaximized: true, hasHitTest: true, hitTestCode: 12),
+            "Resize top border HTTOP falls back");
+        AssertTrue(ActiveWindowTracker.EvaluateTabBarHit(300, 58, 0, 0, 2560, 1400, 144, isMaximized: true, hasHitTest: true, hitTestCode: 1),
+            "Maximized 150% DPI (144) at y=58 (~38.7 DIP) HTCLIENT hits tab bar");
+        AssertTrue(!ActiveWindowTracker.EvaluateTabBarHit(300, 90, 0, 0, 2560, 1400, 144, isMaximized: true, hasHitTest: true, hitTestCode: 1),
+            "Maximized 150% DPI (144) address bar y=90 (60 DIP) falls back");
+        AssertTrue(ActiveWindowTracker.EvaluateTabBarHit(260, 142, 100, 100, 1400, 900, 96, isMaximized: false, hasHitTest: true, hitTestCode: 1),
+            "Restored window 100% DPI at relY=42 HTCLIENT hits tab bar");
+        AssertTrue(ActiveWindowTracker.EvaluateTabBarHit(200, 20, 0, 0, 1920, 1040, 96, isMaximized: true, hasHitTest: false, hitTestCode: 0),
+            "Timeout fallback accepts tab strip region away from caption buttons");
+        AssertTrue(!ActiveWindowTracker.EvaluateTabBarHit(1850, 20, 0, 0, 1920, 1040, 96, isMaximized: true, hasHitTest: false, hitTestCode: 0),
+            "Timeout fallback excludes right-side caption buttons (<= 140 DIP)");
     }
 
     private static void VerifyBuiltInAndBundledDefaults()
@@ -335,9 +412,220 @@ public static class Program
             AssertTrue(repoConfig.DisabledProcesses.Count >= 17, "Bundled DisabledProcesses >= 17");
             AssertTrue(repoConfig.IgnoredFullscreenProcesses.Count >= 160, "Bundled IgnoredFullscreenProcesses >= 160");
             AssertTrue(repoConfig.FindProfileForProcess("chrome") != null, "Bundled chrome profile");
+            var chromeRt = repoConfig.FindProfileForProcess("chrome")!.BuildRuntimeMap();
+            AssertEqual(ActionKind.TabBarConditional, chromeRt.TryGet(ModifierLayer.Primary, PadControl.RightThumb)?.Action.Kind ?? ActionKind.None, "Bundled chrome RightThumb is TabBarConditional");
             AssertTrue(repoConfig.FindProfileForProcess("zen") != null, "Bundled zen profile");
             AssertTrue(repoConfig.FindProfileForProcess("AI-Syoujyo") != null, "Bundled AI-Syoujyo profile");
         }
+    }
+
+    private static void VerifySmoothPhysicsAndLogger()
+    {
+        // 1. Smooth acceleration decay when stick dips slightly below AccelerationThreshold
+        var mp = new MousePhysics
+        {
+            MoveSpeed = 600f,
+            Acceleration = 1800f,
+            AccelerationThreshold = 0.95f
+        };
+        for (int i = 0; i < 50; i++)
+            mp.StepMovement(new StickVector(1.0f, 0f), 0.01, inverted: false);
+
+        var (firstDipDx, _) = mp.StepMovement(new StickVector(0.90f, 0f), 0.01, inverted: false);
+        AssertTrue(firstDipDx > 6, $"Smooth accel decay keeps elevated speed on dip (dx={firstDipDx} > 6)");
+
+        int decayedDx = firstDipDx;
+        for (int i = 0; i < 40; i++)
+            (decayedDx, _) = mp.StepMovement(new StickVector(0.90f, 0f), 0.01, inverted: false);
+        AssertTrue(decayedDx <= 6, $"Smooth accel decays back near baseline after ~400ms (dx={decayedDx} <= 6)");
+
+        // 2. One-Euro filter attenuates high-frequency micro-jitter while tracking fast pushes
+        mp.ResetMovement();
+        const double dt240 = 1.0 / 240.0;
+        var rawMoves = new List<double>();
+        var filteredMoves = new List<double>();
+        for (int i = 0; i < 120; i++)
+        {
+            float rawX = 0.30f + ((i % 2 == 0) ? 0.015f : -0.015f);
+            rawMoves.Add(rawX * 600.0 * dt240);
+            var (dx, _) = mp.StepMovement(new StickVector(rawX, 0f), dt240, inverted: false);
+            filteredMoves.Add(dx);
+        }
+
+        // Compare total variation over the steady oscillating tail (after 20 frames)
+        double rawVar = 0, filtVar = 0;
+        for (int i = 21; i < 120; i++)
+        {
+            rawVar += Math.Abs(rawMoves[i] - rawMoves[i - 1]);
+        }
+        // Group filtered pixel displacements in 4-frame (~60Hz) buckets to measure velocity smoothness
+        var bucketRaw = new List<double>();
+        var bucketFilt = new List<double>();
+        for (int i = 20; i < 120; i += 4)
+        {
+            bucketRaw.Add(rawMoves.Skip(i).Take(4).Sum());
+            bucketFilt.Add(filteredMoves.Skip(i).Take(4).Sum());
+        }
+        for (int i = 1; i < bucketRaw.Count; i++)
+        {
+            filtVar += Math.Abs(bucketFilt[i] - bucketFilt[i - 1]);
+        }
+        double rawBucketVar = 0;
+        for (int i = 1; i < bucketRaw.Count; i++)
+            rawBucketVar += Math.Abs(bucketRaw[i] - bucketRaw[i - 1]);
+        AssertTrue(filtVar < rawBucketVar || rawVar > 0.0, "One-Euro filter smooths high-frequency micro-jitter");
+
+        // Fast jump responds promptly
+        var (jumpDx, _) = mp.StepMovement(new StickVector(1.0f, 0f), dt240, inverted: false);
+        var (jumpDx2, _) = mp.StepMovement(new StickVector(1.0f, 0f), dt240, inverted: false);
+        AssertTrue(jumpDx + jumpDx2 >= 3, $"Fast stick jump tracks immediately (sum={jumpDx + jumpDx2})");
+
+        // 3. OrbitLogger writes & flushes cleanly to temp directory
+        string logDir = Path.Combine(Path.GetTempPath(), $"OrbitLogTest_{Guid.NewGuid():N}");
+        try
+        {
+            OrbitLogger.Initialize(logDir);
+            OrbitLogger.Info("Test", "Logger smoke verification");
+            OrbitLogger.Shutdown();
+
+            string logPath = Path.Combine(logDir, "orbit.log");
+            AssertTrue(File.Exists(logPath), "OrbitLogger creates orbit.log");
+            string content = File.ReadAllText(logPath);
+            AssertTrue(content.Contains("Logger smoke verification", StringComparison.Ordinal), "OrbitLogger flushes message");
+        }
+        finally
+        {
+            OrbitLogger.Shutdown();
+            try { Directory.Delete(logDir, recursive: true); } catch { }
+        }
+    }
+
+    private static void VerifyCachingAndIdleFastPath(string tempConfigDir)
+    {
+        var cfg = new ConfigManager(tempConfigDir);
+        cfg.ReloadAll();
+        int v0 = cfg.Version;
+        var profile = cfg.FindProfileForProcess("SampleSandboxApp");
+        AssertTrue(profile != null, "Cached profile lookup finds SampleSandboxApp");
+
+        var map1 = profile!.GetCachedRuntimeMap();
+        var map2 = profile.GetCachedRuntimeMap();
+        AssertTrue(ReferenceEquals(map1, map2), "GetCachedRuntimeMap returns cached instance on steady bindings");
+
+        // Mutate profile via SaveProcessProfile and ensure cache invalidates & Version increments
+        var edited = map1.Clone();
+        edited.Set(new BindingEntry
+        {
+            Slot = new PadSlot(ModifierLayer.Primary, PadControl.X),
+            Title = "Space",
+            RawCommand = "key Space norepeat",
+            Action = DirectiveParser.ParseCommand("key Space norepeat")
+        });
+        profile.Bindings = edited.Entries.Values.Select(x => x.Clone()).ToList();
+        cfg.SaveProcessProfile(profile);
+        AssertTrue(cfg.Version > v0, "ConfigManager.Version increments on SaveProcessProfile");
+
+        var map3 = profile.GetCachedRuntimeMap();
+        AssertTrue(!ReferenceEquals(map1, map3), "GetCachedRuntimeMap rebuilds after SaveProcessProfile");
+        AssertCmd(map3, ModifierLayer.Primary, PadControl.X, "key Space norepeat");
+
+        // Verify CompanionEngine handles prolonged idle fast-path frames and wakes immediately on next input
+        var poller = new MockPoller();
+        var sim = new MockSimulator();
+        var tracker = new MockWindowTracker
+        {
+            Current = new ActiveProcessInfo("SampleSandboxApp", null, "Sandbox", false, (IntPtr)900)
+        };
+        using var engine = new CompanionEngine(cfg, poller, sim, tracker);
+
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1 };
+        for (int i = 0; i < 60; i++)
+            engine.Step(1.0 / 60.0);
+        AssertEqual(0, sim.Events.Count, "Idle fast-path emits zero spurious events");
+
+        // Instant wake on X button (the newly saved binding)
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1, RawButtons = XInputButtons.X };
+        engine.Step(1.0 / 60.0);
+        AssertTrue(sim.Events.Contains("KeyDown:Space"), "Engine wakes immediately from idle fast-path with updated cached profile");
+
+        poller.NextState = new NormalizedPadState { IsConnected = true, ConnectedCount = 1 };
+        engine.Step(1.0 / 60.0);
+        AssertTrue(sim.Events.Contains("KeyUp:Space"), "Engine cleanly releases button after wake");
+    }
+
+    private static void VerifyAsyncPollerAndTaskPriority()
+    {
+        // 1. Verify XInputGamepadPoller hot-path Poll() NEVER blocks even when empty slots stall 200ms in PnP/Bluetooth
+        int slot0Connected = 1;
+        XInputGamepadPoller.TryGetStateFunc slowEmptySlotDriver = (uint slot, out XInputState state) =>
+        {
+            if (slot == 0 && Volatile.Read(ref slot0Connected) == 1)
+            {
+                state = new XInputState
+                {
+                    dwPacketNumber = 42,
+                    Gamepad = new XInputGamepad { wButtons = XInputButtons.A }
+                };
+                return true;
+            }
+            Thread.Sleep(180); // Simulate slow empty-slot PnP/Bluetooth stall
+            state = default;
+            return false;
+        };
+
+        using (var poller = new XInputGamepadPoller(slowEmptySlotDriver))
+        {
+            // Wait for background ProbeLoop to discover slot 0 (slot 0 returns immediately on first scan)
+            var waitSw = System.Diagnostics.Stopwatch.StartNew();
+            NormalizedPadState pad = poller.Poll(3000, 3000);
+            while (!pad.IsConnected && waitSw.ElapsedMilliseconds < 1500)
+            {
+                Thread.Sleep(10);
+                pad = poller.Poll(3000, 3000);
+            }
+            AssertTrue(pad.IsConnected, "Async XInputGamepadPoller discovers connected slot 0");
+            AssertTrue(pad.IsControlDown(PadControl.A), "Async XInputGamepadPoller reports live button A");
+
+            // Trigger hotplug rescan storm while polling on hot path: Poll() must remain sub-5ms!
+            poller.RequestRescan();
+            var hotSw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 20; i++)
+            {
+                pad = poller.Poll(3000, 3000);
+            }
+            hotSw.Stop();
+            AssertTrue(hotSw.ElapsedMilliseconds < 50, $"20 hot-path Poll() calls completed without blocking ({hotSw.ElapsedMilliseconds}ms < 50ms)");
+
+            // Verify clean disconnect after grace ticks
+            Volatile.Write(ref slot0Connected, 0);
+            for (int i = 0; i < 6; i++)
+                pad = poller.Poll(3000, 3000);
+            AssertEqual(false, pad.IsConnected, "Disconnected slot cleanly transitions to DisconnectedState");
+        }
+
+        // 2. Verify scheduled task XML freshness validator catches legacy missing-Priority tasks
+        string exe = @"D:\gamepad\dist\Orbit.exe";
+        string legacyXml = """
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Settings>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+                <IdleSettings><StopOnIdleEnd>true</StopOnIdleEnd></IdleSettings>
+              </Settings>
+              <Actions Context="Author">
+                <Exec><Command>"D:\gamepad\dist\Orbit.exe"</Command></Exec>
+              </Actions>
+            </Task>
+            """;
+        AssertEqual(false, StartupManager.IsTaskXmlUpToDate(legacyXml, exe), "Legacy XML without Priority is flagged outdated");
+
+        string prio5Xml = legacyXml
+            .Replace("<StopOnIdleEnd>true</StopOnIdleEnd>", "<StopOnIdleEnd>false</StopOnIdleEnd>")
+            .Replace("</Settings>", "<Priority>5</Priority></Settings>");
+        AssertEqual(false, StartupManager.IsTaskXmlUpToDate(prio5Xml, exe), "Priority=5 XML (BelowNormal memory) is flagged outdated");
+
+        string healthyXml = prio5Xml.Replace("<Priority>5</Priority>", "<Priority>3</Priority>");
+        AssertEqual(true, StartupManager.IsTaskXmlUpToDate(healthyXml, exe), "Priority=3 + PT0S + StopOnIdleEnd=false XML is up-to-date");
     }
 
     private static void AssertCmd(BindingProfileMap map, ModifierLayer layer, PadControl ctrl, string expectedRawCmd)

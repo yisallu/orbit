@@ -1,12 +1,12 @@
 process: chrome
 title: Google Chrome
+backbutton @ Use Secondary Bindings: modifier back
 a @ Left mouse button: mouse left
 dpad right @ Right: key right
 dpad up @ Up: key up
 dpad down @ Down: key down
 left stick @ Mouse movement: mouse movement
 right stick @ Mouse scroll: mouse scroll
-backbutton @ Use Secondary Bindings: modifier back
 back guide @ Turn off controller: cmd turnOffController
 back y @ Display PC screen only: cmd process displayswitch.exe /internal
 back x @ Close tab (Ctrl+W): key LControlKey+W norepeat
@@ -24,7 +24,7 @@ left thumb @ Show Virtual Keyboard: virtualkeyboard show
 back dpad left @ Shift+x （重复）: key LShiftKey+X
 back a @ Refresh (F5): key F5 norepeat
 back b @ Ctrl+3: key LControlKey+D3 norepeat
-right thumb @ Middle mouse button: mouse middle
+right thumb @ Tab Bar Close / Task Switcher: cmd ifTabBar "mouse middle" else "cmd keyCombo LControlKey LMenu Tab"
 back left shoulder @ F8: key F8 norepeat
 dpad left @ Left: key Left norepeat
 guide @ AltGr: key RMenu norepeat

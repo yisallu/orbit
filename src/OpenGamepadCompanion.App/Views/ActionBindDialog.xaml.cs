@@ -168,6 +168,7 @@ public partial class ActionBindDialog : Window
             (VectorIcons.RadialKeyboard, "键盘切换中/英", "Cycle Virtual Keyboard Language", "virtualkeyboard language"),
             (VectorIcons.LayerSecondary, "按住切换副层 (Back)", "Use Secondary Bindings", "modifier back"),
             (VectorIcons.WindowSwitch, "任务切换视图", "Open Task Switcher (Ctrl+Alt+Tab)", "cmd keyCombo LControlKey LMenu Tab"),
+            (VectorIcons.WindowSwitch, "标签栏关标签 / 任务切换", "Tab Bar Close / Task Switcher", "cmd ifTabBar \"mouse middle\" else \"cmd keyCombo LControlKey LMenu Tab\""),
             (VectorIcons.DesktopMonitor, "最小化所有窗口", "Minimize all windows", "cmd keyCombo LWin M"),
             (VectorIcons.ScreenSwitch, "仅电脑主屏幕", "Display PC screen only", "cmd process displayswitch.exe /internal"),
             (VectorIcons.ScreenSwitch, "仅第二外接屏", "Display second screen only", "cmd process displayswitch.exe /external"),

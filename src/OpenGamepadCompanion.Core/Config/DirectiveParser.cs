@@ -216,6 +216,35 @@ public static class DirectiveParser
                 };
             }
 
+            case "iftabbar":
+            {
+                if (tokens.Count < 4)
+                    return BindingAction.None;
+
+                string tabCmd = tokens[2];
+                string fallbackCmd = tokens[3].Equals("else", StringComparison.OrdinalIgnoreCase)
+                    ? (tokens.Count >= 5 ? tokens[4] : "")
+                    : tokens[3];
+
+                var tabAction = ParseCommand(tabCmd);
+                if (tabAction.Kind == ActionKind.TabBarConditional)
+                    tabAction = BindingAction.None;
+
+                var fallbackAction = ParseCommand(fallbackCmd);
+                if (fallbackAction.Kind == ActionKind.TabBarConditional)
+                    fallbackAction = BindingAction.None;
+
+                if (tabAction.Kind == ActionKind.None && fallbackAction.Kind == ActionKind.None)
+                    return BindingAction.None;
+
+                return new BindingAction
+                {
+                    Kind = ActionKind.TabBarConditional,
+                    TabBarAction = tabAction,
+                    FallbackAction = fallbackAction
+                };
+            }
+
             default:
                 return BindingAction.None;
         }
